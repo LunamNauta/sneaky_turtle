@@ -39,7 +39,7 @@ SneakyTurtle is a [Tauri](https://tauri.app/) app, so you need:
 ### Install
 
 ```bash
-git clone git@github.com/LunamNauta/sneaky_turtle
+git clone https://github.com/LunamNauta/sneaky_turtle.git
 cd sneaky_turtle
 npm install
 ```
