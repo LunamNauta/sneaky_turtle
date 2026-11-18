@@ -1,0 +1,58 @@
+[package]
+name = "sneakyturtle"
+version = "0.1.0"
+description = "SneakyTurtle - serverless, end-to-end encrypted peer-to-peer messenger"
+edition = "2021"
+rust-version = "1.77"
+
+[lib]
+# The _lib suffix avoids a name clash with the binary on Windows.
+# staticlib/cdylib are required by Tauri's mobile (Android/iOS) targets.
+name = "sneakyturtle_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+# --- Application shell -------------------------------------------------------
+tauri = { version = "2", features = [] }
+tauri-plugin-log = "2"
+tauri-plugin-notification = "2"
+log = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
+futures = "0.3"
+uuid = { version = "1", features = ["v4"] }
+base64 = "0.22"
+
+# --- Networking --------------------------------------------------------------
+# default-features = false: we list exactly what we use so Android builds stay lean.
+libp2p = { version = "0.55", default-features = false, features = [
+  "tokio", "tcp", "quic", "dns", "noise", "yamux", "ed25519", "macros",
+  "identify", "ping", "mdns", "upnp", "relay", "dcutr",
+  "request-response", "cbor",
+] }
+
+# --- Application-layer cryptography (on top of libp2p's Noise transport) ------
+x25519-dalek = { version = "2", features = ["static_secrets"] }
+chacha20poly1305 = "0.10"
+hkdf = "0.12"
+sha2 = "0.10"
+argon2 = "0.5"
+
+# --- Storage -----------------------------------------------------------------
+# "bundled" compiles SQLite from source so Android needs no system library.
+rusqlite = { version = "0.32", features = ["bundled"] }
+
+# Native QR scanner exists on mobile only.
+[target.'cfg(any(target_os = "android", target_os = "ios"))'.dependencies]
+tauri-plugin-barcode-scanner = "2"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true

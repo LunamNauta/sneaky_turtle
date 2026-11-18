@@ -1,0 +1,58 @@
+/* components.css - modals, scanners, forms inside modals and group/contact widgets. */
+
+/* ---------- modal: dialog on desktop, bottom sheet on phones ---------- */
+.modal-scrim { position: fixed; inset: 0; z-index: 50; display: grid; place-items: center; padding: 20px; background: var(--st-scrim); backdrop-filter: blur(4px); animation: fade 0.15s; }
+.modal-sheet { width: min(460px, 100%); max-height: min(86dvh, 780px); display: flex; flex-direction: column; background: var(--st-panel); border: 1px solid var(--st-border); border-radius: var(--st-radius-lg); box-shadow: var(--st-shadow); animation: pop 0.22s var(--st-ease); }
+.modal-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 14px 12px 4px 22px; }
+.modal-head h2 { font-size: 19px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.modal-body { display: flex; flex-direction: column; gap: 14px; padding: 10px 22px 22px; overflow-y: auto; }
+
+@media (max-width: 860px) {
+  .modal-scrim { place-items: end center; padding: 0; }
+  .modal-sheet { width: 100%; max-height: 92dvh; border-radius: var(--st-radius-lg) var(--st-radius-lg) 0 0; animation: slide-up 0.26s var(--st-ease); }
+  .modal-body { padding-bottom: calc(22px + env(safe-area-inset-bottom)); }
+}
+
+/* ---------- add contact ---------- */
+.preview-card { display: flex; flex-direction: column; gap: 12px; text-align: center; }
+.preview-card .avatar { align-self: center; }
+.preview-card h3 { font-size: 21px; }
+.paste, .mine, .scan-error { display: flex; flex-direction: column; gap: 12px; }
+.qr-box { align-self: center; line-height: 0; padding: 14px; background: #fff; border-radius: 18px; box-shadow: 0 6px 24px rgba(0, 0, 0, 0.25); } /* QR codes need a white background in every theme */
+.qr-box svg { width: min(248px, 68vw); height: auto; }
+
+/* ---------- QR scanner ---------- */
+.webcam { display: flex; flex-direction: column; gap: 12px; }
+.webcam-view { position: relative; aspect-ratio: 1; overflow: hidden; border-radius: var(--st-radius); background: #000; }
+.webcam-view video { width: 100%; height: 100%; object-fit: cover; }
+.webcam-wait { position: absolute; inset: 0; display: grid; place-content: center; justify-items: center; gap: 8px; background: var(--st-surface); color: var(--st-text-muted); }
+.scan-frame { position: absolute; inset: 18%; border: 3px solid var(--st-accent); border-radius: 18px; box-shadow: 0 0 0 999px rgba(0, 0, 0, 0.35); pointer-events: none; }
+
+/* Phones: the native scanner renders the camera BEHIND the webview, so everything but the
+   overlay is hidden and every background made transparent while `html.is-scanning` is set. */
+.scan-overlay { position: fixed; inset: 0; z-index: 200; display: flex; flex-direction: column; align-items: center; justify-content: flex-end; gap: 16px; padding: 24px 24px calc(32px + env(safe-area-inset-bottom)); color: #fff; text-align: center; text-shadow: 0 1px 6px rgba(0, 0, 0, 0.7); }
+.scan-overlay .scan-frame { inset: auto; top: 20%; left: 50%; width: min(72vw, 320px); aspect-ratio: 1; transform: translateX(-50%); box-shadow: none; }
+html.is-scanning, html.is-scanning body, html.is-scanning #root { background: transparent !important; }
+html.is-scanning body * { visibility: hidden; }
+html.is-scanning .scan-overlay, html.is-scanning .scan-overlay * { visibility: visible; }
+html.is-scanning .modal-scrim { background: transparent !important; backdrop-filter: none !important; }
+
+/* ---------- settings ---------- */
+.profile { display: flex; align-items: center; gap: 14px; }
+.profile div { display: flex; flex-direction: column; }
+.status-box details { flex-basis: 100%; font-size: 13px; color: var(--st-text-muted); }
+.status-box summary { cursor: pointer; }
+.addr-list { margin: 4px 0 10px; padding-left: 18px; font-family: var(--st-mono); font-size: 12px; overflow-wrap: anywhere; }
+.status-box { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 14px; padding: 10px 14px; background: var(--st-accent-soft); border-radius: var(--st-radius-sm); }
+
+/* ---------- groups ---------- */
+.pick-list { display: flex; flex-direction: column; gap: 6px; max-height: 280px; overflow-y: auto; }
+.pick { display: flex; align-items: center; gap: 12px; padding: 8px 10px; background: var(--st-surface); border: 1px solid transparent; border-radius: 12px; cursor: pointer; transition: background 0.12s, border-color 0.12s; }
+.pick.on { background: var(--st-accent-soft); border-color: var(--st-accent); }
+.inline-form { display: flex; gap: 8px; }
+.member-list { display: flex; flex-direction: column; }
+.member { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; padding: 8px 0; border-bottom: 1px solid var(--st-border); }
+.member:last-child { border-bottom: 0; }
+.member-name { flex: 1; min-width: 120px; font-weight: 600; }
+.member-name em { font-style: normal; font-weight: 400; color: var(--st-text-muted); }
+.member-name small { font-weight: 400; color: var(--st-text-faint); }

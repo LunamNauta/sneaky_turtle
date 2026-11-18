@@ -1,0 +1,20 @@
+# Doxygen configuration for SneakyTurtle (Rust backend + TypeScript frontend).
+# Run:  doxygen Doxyfile      Output: docs/doxygen/html/index.html
+PROJECT_NAME           = "SneakyTurtle"
+PROJECT_BRIEF          = "Serverless, end-to-end encrypted peer-to-peer messenger"
+OUTPUT_DIRECTORY       = docs/doxygen
+INPUT                  = src src-tauri/src README.md
+FILE_PATTERNS          = *.rs *.ts *.tsx *.md
+RECURSIVE              = YES
+# Doxygen has no native Rust/TSX parser; treating them as C++/JavaScript is enough
+# to pick up the @brief/@param/@return comments.
+EXTENSION_MAPPING      = rs=C++ ts=JavaScript tsx=JavaScript
+EXTRACT_ALL            = YES
+EXTRACT_PRIVATE        = YES
+EXTRACT_STATIC         = YES
+JAVADOC_AUTOBRIEF      = YES
+MARKDOWN_SUPPORT       = YES
+USE_MDFILE_AS_MAINPAGE = README.md
+GENERATE_LATEX         = NO
+HAVE_DOT               = NO
+QUIET                  = YES

@@ -1,118 +1,144 @@
 # SneakyTurtle
 
-A decentralized, end-to-end encrypted desktop messaging app. SneakyTurtle lets people chat one-to-one and in small groups without routing messages through a central server.
+A private messenger with **no server**. Devices talk directly to each other over
+[libp2p](https://libp2p.io); message contents are encrypted end-to-end on top of libp2p's
+own encrypted transport. One codebase for desktop (Windows/macOS/Linux) and Android.
 
-Built by Team SneakyTurtle for SWENG 411.
+| Layer     | Tech |
+|-----------|------|
+| Shell     | Tauri 2 (desktop + Android) |
+| Backend   | Rust: libp2p 0.55, rusqlite (SQLite, bundled), x25519 + XChaCha20-Poly1305, Argon2id |
+| Frontend  | React 18 + TypeScript + Vite, zustand, qrcode.react, jsQR |
 
-> **Status:** semester-project prototype. It demonstrates the core ideas of private peer-to-peer messaging and is not production software. See [Security and privacy](#security-and-privacy) before relying on it for anything sensitive.
+> **Why React and not React Native?** React Native renders native widgets through its own
+> runtime and cannot be hosted inside Tauri's webview. Tauri apps use regular React (DOM),
+> which gives the same component model and runs unchanged on desktop and Android.
 
-## Why
+## Features (and the use case they implement)
 
-Centralized messaging services concentrate user data, create single points of failure, and make it easier for an operator (or an authority with influence over it) to monitor or block communication. SneakyTurtle explores a different tradeoff:
-
-- **No central message server.** Peers connect directly to each other.
-- **End-to-end encryption.** Only the sender and the intended recipients can read message contents.
-- **No accounts.** Your identity is a cryptographic key pair created on your device. No email address or phone number is needed.
-- **Local data only.** Contacts, keys, and chat history are stored on your machine.
-
-## Features
-
-- Identity key pair generated on first launch, with a display name you choose
-- Add contacts by exchanging a shareable contact code
-- Direct peer-to-peer connections with online/offline status for each contact
-- One-to-one text messaging (up to 4000 characters) with delivery status (sending, delivered, failed to send)
-- Unread counts and desktop notifications
-- Group chats of up to 10 members, with owner-managed membership and group name
-- Local storage of conversations, contacts, and groups, with options to delete a message, a conversation, or all local data
-- Clear error messages for failed connections (invalid contact code, unreachable contact, timeout, failed peer authentication)
+| Feature | Use case | Where |
+|---------|----------|-------|
+| Create account, keys generated and stored encrypted | UC-002 | `commands/account.rs`, `crypto/vault.rs` |
+| Add contact by **QR scan** (default), pasted code, or picture of a QR | UC-003 | `AddContactModal.tsx`, `QrScanner.tsx`, `network/contact_code.rs` |
+| Secure peer connection, 5 retries / 5 s, key-mismatch detection | UC-004 | `network/node.rs`, `chat/inbound.rs` |
+| 1-1 messaging, ≤ 4000 chars, sending → delivered → read, retry | UC-001 | `chat/outbound.rs`, `chat/inbound.rs` |
+| Groups: create, message, rename, add/remove members, admins, leave | extra | `commands/groups.rs`, `chat/inbound.rs::on_group_sync` |
+| Reach people outside your local network | extra | see *Connectivity* below |
+| SQLite storage, message bodies encrypted at rest | all | `storage/*` |
+| Dark (default) / light theme, one-file colour palette | UI | `src/theme/palette.ts` |
 
 ## Getting started
 
-### Prerequisites
-
-SneakyTurtle is a [Tauri](https://tauri.app/) app, so you need:
-
-- [Node.js](https://nodejs.org/) and npm
-- [Rust](https://www.rust-lang.org/tools/install) (installed with `rustup`)
-- The Tauri system prerequisites for your platform. See the [Tauri prerequisites guide](https://tauri.app/start/prerequisites/) for details.
-
-### Install
+Prerequisites: Node 20+, Rust (stable), and the
+[Tauri 2 prerequisites](https://v2.tauri.app/start/prerequisites/) for your OS.
 
 ```bash
-git clone https://github.com/LunamNauta/sneaky_turtle.git
-cd sneaky_turtle
 npm install
+
+# First time only - this code was written without access to a Rust toolchain, so run these
+# and fix any API drift in the pinned crate versions (see "Status" below):
+cd src-tauri && cargo check && cargo test && cd ..
+
+npm run tauri dev            # desktop
 ```
 
-### Run in development
+**Android** (needs Android Studio, SDK + NDK, JDK 17, and `rustup target add aarch64-linux-android armv7-linux-androideabi i686-linux-android x86_64-linux-android`):
 
 ```bash
-npm run tauri dev
+npm run tauri android init   # generates src-tauri/gen/android (once)
+npm run tauri android dev    # run on a device/emulator
+npm run tauri android build  # release APK/AAB
 ```
+After `android init`, add to `src-tauri/gen/android/app/src/main/AndroidManifest.xml`
+(needed for local-network discovery; the app works without them by using the addresses in contact codes):
+```xml
+<uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+<uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
+```
+Icons are placeholders: `python3 scripts/make_placeholder_icons.py`, or
+`npm run tauri icon your-logo.png` for the full set (including Android).
 
-The first run compiles the Rust backend and can take several minutes. Later runs are much faster.
-
-### Build a release
-
+**Try it with two instances on one machine:**
 ```bash
-npm run tauri build
+SNEAKYTURTLE_DATA_DIR=/tmp/turtle-b npm run tauri dev   # second profile (random port fallback)
 ```
+Open "My code" in one instance, paste it in "Add contact → Paste code" of the other.
 
-## Using the app
+## Project layout
 
-1. **First launch:** SneakyTurtle creates your identity key pair automatically. Set a display name when prompted.
-2. **Add a contact:** copy your contact code and send it to the other person through any channel you trust. Paste their code to add them. The other person must accept the request.
-3. **Chat:** open a contact and send a message. Both people need to be online for a message to be delivered.
-4. **Groups:** create a group from your contacts (a group needs at least 2 other contacts, up to 10 members total). The group owner can add or remove members and rename the group. Any member can leave.
-5. **Delete data:** you can delete single messages, whole conversations, or all local data from the app.
+```
+src/                         React frontend
+  theme/palette.ts           ← ALL colours (dark + light). Edit here to re-skin.
+  api/                       typed invoke() wrappers, event subscriptions, DTO types
+  store/useApp.ts            global state (zustand) + backend event handlers
+  screens/, components/      UI;   styles/ → base.css, layout.css, components.css
+src-tauri/src/
+  lib.rs                     app setup + command registration
+  commands/                  thin Tauri commands (account, contacts, messages, groups, settings)
+  chat/                      messaging rules: inbound.rs (what we accept), outbound.rs (what we send)
+  network/                   libp2p: behaviour.rs, node.rs (event loop), protocol.rs, contact_code.rs
+  crypto/                    identity.rs (Ed25519), encryption.rs (sealed box), vault.rs (password keys)
+  storage/                   schema.rs (migrations) + one module per table family
+  dto.rs, events.rs, state.rs, error.rs
+```
+Data flow: `React → api/commands.ts → Tauri command → chat/storage → network::NodeHandle`.
+Incoming: `libp2p → network/node.rs → chat/inbound.rs → SQLite → events.rs → store/useApp.ts`.
 
-To try it out you need two running instances, for example on two computers on the same network.
+## How it works
 
-## Architecture
+**Identity.** Each account has an Ed25519 key (libp2p PeerId) and an X25519 key (message
+encryption). Both private keys live in the `account` table, sealed with a key derived from the
+password (Argon2id → HKDF). There is no password hash: a wrong password simply fails to decrypt.
 
-SneakyTurtle is organized into decoupled layers so that the interface, cryptography, and networking can be maintained and tested independently:
+**Contact code** (`ST1:…`, the QR payload): name, public keys, current network addresses, all
+signed with the identity key, so it cannot be tampered with in transit. A key fingerprint is shown
+so two people can compare it verbally. Adding a contact is a handshake: *request → they accept →
+both sides store each other*. Only accepted contacts can message you.
 
-| Package | Responsibility |
-|---|---|
-| GUI | Windows, contact list, conversation view, group view, settings, notifications, error banners |
-| Controllers | Handle user actions and coordinate the layers below (identity, contacts, messaging, groups, settings) |
-| Services | Core entities: identity, contacts, messaging, groups |
-| Storage | Local, encrypted persistence for contacts, keys, messages, groups, and app data |
-| Cryptography | Key generation, message encryption, storage encryption, integrity checking |
-| Networking | Peer discovery and management, reconnection, message enveloping, group delivery |
+**Message protection** (three layers): libp2p Noise (transport) → payload encrypted to the
+recipient's X25519 key with a fresh ephemeral key per message → Ed25519 signature over the
+ciphertext, sender and recipient. The receiver verifies, then decrypts.
 
-Peer-to-peer networking is built on [libp2p](https://libp2p.io/). Each peer runs the same software. There is no server component.
+**Delivery.** One request/response per message; the reply is the delivery ack. Read receipts are
+queued in SQLite and re-sent when the peer reconnects. There is **no store-and-forward**: if the
+contact is offline after 5 retries the message is marked *failed* and can be resent (UC-001 5A).
 
-The full design documents (requirements specification, package, component, and deployment diagrams) are in `docs/` *(update this path to match the repo)*.
+**Groups.** Fan-out: the sender encrypts one copy per member. Membership is replicated; admins
+publish a new `epoch` and receivers only accept newer epochs from an admin in *their* copy.
+Admins re-push state to members that were offline (`synced_epoch`).
 
-## Security and privacy
+**Connectivity ("outside the network").** With no server, reaching someone off your Wi-Fi needs
+one of: a forwarded port / public IPv6 (list it under *Settings → Public addresses*; UPnP is
+attempted automatically), or a **relay** run by any friend with a public address
+(*Settings → Relay nodes* / *act as relay*; libp2p DCUtR then tries to hole-punch a direct link).
+On the same LAN, mDNS finds contacts automatically.
 
-SneakyTurtle aims to protect message contents, but it does not claim to make you anonymous.
+## Theming
 
-- Message contents are end-to-end encrypted, and peers are authenticated by their public keys.
-- Your private key is stored only on your device and is encrypted at rest. Message history and credentials are stored encrypted.
-- You are warned if a contact's public key changes.
-- Message contents are never written to logs.
-- **Metadata may be visible.** Because peers connect directly, other parties can see network metadata such as IP addresses.
-- **Anonymity is not guaranteed.** Decentralization does not prevent internet providers or governments from monitoring or blocking network traffic.
-- Keys are your responsibility. There is no account recovery: if you lose your key, you lose your identity.
+Edit `src/theme/palette.ts` (`dark`, `light`, `DEFAULT_THEME`, `avatarTones`). Tokens become CSS
+variables `--st-*`; stylesheets never contain raw colours (the QR background is the one deliberate
+exception). To add a token: add it to `Palette` and both palettes, then use `var(--st-your-token)`.
 
-This is a student prototype and has not been independently audited.
+## Conventions
 
-## Limitations
+- Doxygen comments (`@brief`, `@param`, `@return`, `@file`) on every module and public item;
+  `doxygen Doxyfile` builds the docs. Comment the *why* of anything non-obvious.
+- Every UI-visible failure is an `AppError` (serialized as text → toast).
+- **Never nest `db.with(..)`** and never `.await` inside it (non-re-entrant mutex).
+- Wire/DTO changes: update Rust (`dto.rs`/`protocol.rs`), `src/api/types.ts`, and bump `PROTOCOL_NAME` if the wire format breaks.
+- DB changes: add a migration in `storage/schema.rs`; never edit a released one.
 
-- Messages can only be delivered while the recipient is online; otherwise the message is marked as failed to send
-- Prototype scale: up to 10 members per group, and no support for very large groups or high message volumes
-- No mobile support, advanced anonymity features, or production-grade reliability
-- Peers behind restrictive firewalls or NAT may not be able to connect directly
+## Status and known limitations (v1)
 
-## Team
-
-- Evan Bartley
-- Ayden Kranz
-- Caleb Clark
-- Morgan Koch
-
-## License
-
-N/A
+- **Not compiled yet.** Written without a Rust toolchain or network access: run `cargo check`
+  first. libp2p/Tauri are pinned to minor versions (`libp2p 0.55`, `tauri 2`); small API drift
+  is the most likely thing to need a touch-up (most likely spots: `network/behaviour.rs`, `network/node.rs`).
+  The frontend was type-checked against stubs only.
+- No offline queue (by design for v1) and no push: Android only receives while the app is open
+  (a foreground service is the next step).
+- Group read receipts and per-member delivery are not tracked; removed/leaving members who are
+  offline learn about it only when an admin reconnects with them (leave notices are not retried).
+- Concurrent edits by two admins can drop one change (last higher epoch wins).
+- Metadata in SQLite (contacts, timestamps) is not encrypted, only keys and message bodies. SQLCipher would close that.
+- Contact requests from unknown peers are not rate-limited.
+- Changing the password and key rotation are not implemented.
