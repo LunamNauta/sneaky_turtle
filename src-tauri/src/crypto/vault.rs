@@ -4,7 +4,13 @@
 //! Pipeline:  password --Argon2id(salt)--> master --HKDF--> { vault_key, db_key }
 //!
 //! - `vault_key` seals the private keys stored in the `account` table.
-//! - `db_key`    seals message bodies (field-level encryption in SQLite).
+//! - `db_key`    seals message bodies (field-level encryption in SQLite) - but only for
+//!               accounts created before the data key existed (see below).
+//!
+//! The message key is really a random *data key* kept inside the vault, so changing the
+//! password only re-seals the vault and never touches message rows. Legacy vaults without
+//! a data key keep using the password-derived `db_key`; `change_password` copies that key
+//! into the vault so the history stays readable afterwards.
 //!
 //! A wrong password makes the AEAD tag check fail, which doubles as password
 //! verification, so no password hash is stored anywhere.
@@ -43,12 +49,29 @@ pub struct Secrets {
   pub identity: String,
   /// Base64 of the raw 32-byte X25519 secret.
   pub x25519: String,
+  /// Base64 of the random 32-byte key that seals message bodies. Absent in legacy vaults.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub data_key: Option<String>,
 }
 
 impl Secrets {
   /// @brief Builds the serializable form from raw bytes.
   pub fn new(identity: &[u8], x25519: &[u8; 32]) -> Self {
-    Self { identity: B64.encode(identity), x25519: B64.encode(x25519) }
+    Self { identity: B64.encode(identity), x25519: B64.encode(x25519), data_key: None }
+  }
+
+  /// @brief Attaches the message-encryption key.
+  pub fn with_data_key(mut self, key: &[u8; 32]) -> Self {
+    self.data_key = Some(B64.encode(key));
+    self
+  }
+
+  /// @brief The message-encryption key, if this vault has one.
+  pub fn data_key(&self) -> AppResult<Option<[u8; 32]>> {
+    let Some(text) = &self.data_key else { return Ok(None) };
+    let corrupt = || AppError::Internal("account vault is corrupted".into());
+    let bytes: [u8; 32] = B64.decode(text).map_err(|_| corrupt())?.try_into().map_err(|_| corrupt())?;
+    Ok(Some(bytes))
   }
 
   /// @brief Decodes the base64 fields back to raw bytes.
@@ -61,6 +84,13 @@ impl Secrets {
       .map_err(|_| corrupt())?;
     Ok((identity, x25519))
   }
+}
+
+/// @brief Random 32-byte key for sealing message bodies.
+pub fn random_data_key() -> [u8; 32] {
+  let mut key = [0u8; 32];
+  OsRng.fill_bytes(&mut key);
+  key
 }
 
 /// @brief Random salt for a new account.
@@ -140,9 +170,61 @@ pub fn open_secrets(vault_key: &[u8; 32], blob: &[u8]) -> AppResult<Secrets> {
   serde_json::from_slice(&json).map_err(|_| AppError::Internal("account vault is corrupted".into()))
 }
 
+/// @brief Re-protects a vault with a new password.
+///
+/// Verifies `old_password` (by opening the vault), makes sure the message key is stored in
+/// the vault, then seals everything under a fresh salt and the new password. Nothing is
+/// written here: the caller stores the returned pair in one statement, so a failure leaves
+/// the old password working.
+/// @return (new salt, new vault blob)
+/// @note CPU heavy (two Argon2 runs): call from `spawn_blocking`.
+pub fn change_password(old_password: &str, new_password: &str, salt: &[u8], blob: &[u8]) -> AppResult<(Vec<u8>, Vec<u8>)> {
+  let old = derive_keys(old_password, salt)?;
+  let mut secrets = open_secrets(&old.vault_key, blob)?; // WrongPassword if the old one is wrong
+  if secrets.data_key()?.is_none() {
+    // Legacy account: the password-derived key encrypted the messages, so pin it.
+    secrets = secrets.with_data_key(&old.db_key);
+  }
+  let new_salt = random_salt();
+  let new = derive_keys(new_password, &new_salt)?;
+  Ok((new_salt.to_vec(), seal_secrets(&new.vault_key, &secrets)?))
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn password_change_keeps_the_message_key() {
+    let salt = random_salt();
+    let keys = derive_keys("old password", &salt).unwrap();
+    let data_key = random_data_key();
+    let secrets = Secrets::new(b"id", &[3u8; 32]).with_data_key(&data_key);
+    let blob = seal_secrets(&keys.vault_key, &secrets).unwrap();
+
+    assert!(matches!(change_password("nope nope", "new password", &salt, &blob), Err(AppError::WrongPassword)));
+    let (new_salt, new_blob) = change_password("old password", "new password", &salt, &blob).unwrap();
+    assert_ne!(new_salt, salt.to_vec());
+
+    let new_keys = derive_keys("new password", &new_salt).unwrap();
+    let opened = open_secrets(&new_keys.vault_key, &new_blob).unwrap();
+    assert_eq!(opened.data_key().unwrap(), Some(data_key));
+    // The old password no longer opens the new vault.
+    assert!(open_secrets(&keys.vault_key, &new_blob).is_err());
+  }
+
+  #[test]
+  fn legacy_vault_gets_its_derived_key_pinned() {
+    let salt = random_salt();
+    let keys = derive_keys("old password", &salt).unwrap();
+    let blob = seal_secrets(&keys.vault_key, &Secrets::new(b"id", &[3u8; 32])).unwrap();
+    assert!(open_secrets(&keys.vault_key, &blob).unwrap().data_key().unwrap().is_none());
+
+    let (new_salt, new_blob) = change_password("old password", "new password", &salt, &blob).unwrap();
+    let new_keys = derive_keys("new password", &new_salt).unwrap();
+    let opened = open_secrets(&new_keys.vault_key, &new_blob).unwrap();
+    assert_eq!(opened.data_key().unwrap(), Some(keys.db_key));
+  }
 
   #[test]
   fn vault_round_trip_and_wrong_password() {

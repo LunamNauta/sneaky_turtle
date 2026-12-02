@@ -26,6 +26,8 @@ export const api = {
     invoke<AccountInfo>('create_account', { username, password }),
   login: (password: string) => invoke<AccountInfo>('login', { password }),
   logout: () => invoke<void>('logout'),
+  changePassword: (oldPassword: string, newPassword: string) =>
+    invoke<void>('change_password', { oldPassword, newPassword }),
 
   // --- contacts
   myContactCode: () => invoke<ContactCodeInfo>('get_my_contact_code'),

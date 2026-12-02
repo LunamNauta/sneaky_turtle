@@ -130,15 +130,23 @@ exception). To add a token: add it to `Palette` and both palettes, then use `var
 
 ## Status and known limitations (v1)
 
-- **Not compiled yet.** Written without a Rust toolchain or network access: run `cargo check`
-  first. libp2p/Tauri are pinned to minor versions (`libp2p 0.55`, `tauri 2`); small API drift
-  is the most likely thing to need a touch-up (most likely spots: `network/behaviour.rs`, `network/node.rs`).
-  The frontend was type-checked against stubs only.
+- **Verification.** `cargo check`, `cargo test` (36 tests) and `npm run build` pass with Rust 1.91 and
+  the committed `Cargo.lock`. The two-node network path, the Tauri UI and Android have not been
+  exercised on real devices from this repository's CI-less setup, so do a manual two-device pass.
+- **Groups are a signed op log** (`chat/group_log.rs`, `chat/group_sync.rs`). Concurrent edits by
+  several admins merge deterministically instead of overwriting each other, and removed or
+  leaving members who are offline are still sent the log when they reconnect (their pending
+  update lives in `group_peers`). Limits: a group accepts at most 2000 changes in its lifetime
+  (no compaction yet); a person can only be invited by someone they already have as a contact;
+  groups created before this change are frozen (readable, not synced) and can be deleted.
+- **Password change** is implemented (Settings > Security). Message text is sealed with a random
+  data key stored in the vault, so changing the password does not touch message rows. Accounts
+  created earlier keep their password-derived key, which is copied into the vault on the first
+  change. **Key rotation is not implemented.**
+- **Contact requests from strangers are rate-limited** (`chat/ratelimit.rs`): 6 per 10 minutes per
+  peer, 30 per hour overall, at most 100 unanswered requests stored. The counters are in memory.
 - No offline queue (by design for v1) and no push: Android only receives while the app is open
   (a foreground service is the next step).
-- Group read receipts and per-member delivery are not tracked; removed/leaving members who are
-  offline learn about it only when an admin reconnects with them (leave notices are not retried).
-- Concurrent edits by two admins can drop one change (last higher epoch wins).
-- Metadata in SQLite (contacts, timestamps) is not encrypted, only keys and message bodies. SQLCipher would close that.
-- Contact requests from unknown peers are not rate-limited.
-- Changing the password and key rotation are not implemented.
+- Group read receipts and per-member delivery are not tracked.
+- Metadata in SQLite (contacts, timestamps, group names) is not encrypted, only keys and message
+  bodies. SQLCipher would close that.

@@ -8,7 +8,7 @@ use tauri::State;
 use x25519_dalek::{ PublicKey as X25519Public, StaticSecret };
 
 use crate::{
-  chat::now_ms,
+  chat::{ now_ms, ratelimit::Limits },
   crypto::{ encryption, identity, vault::{ self, FieldCipher, Secrets } },
   dto::{ self, AccountInfo, AccountStatus },
   error::{ AppError, AppResult },
@@ -53,7 +53,8 @@ fn build_account(username: String, password: String) -> AppResult<(AccountRow, U
 
   let salt = vault::random_salt();
   let keys = vault::derive_keys(&password, &salt)?;
-  let secrets = Secrets::new(&identity::encode_keypair(&keypair)?, &enc_secret.to_bytes());
+  let data_key = vault::random_data_key();
+  let secrets = Secrets::new(&identity::encode_keypair(&keypair)?, &enc_secret.to_bytes()).with_data_key(&data_key);
   let vault_blob = vault::seal_secrets(&keys.vault_key, &secrets)?;
 
   let public = keypair.public();
@@ -66,7 +67,7 @@ fn build_account(username: String, password: String) -> AppResult<(AccountRow, U
     vault: vault_blob,
     created_at: now_ms(),
   };
-  Ok((row, Unlocked { keypair, enc_secret, db_key: keys.db_key }))
+  Ok((row, Unlocked { keypair, enc_secret, db_key: data_key }))
 }
 
 /// Decrypts the vault with the password (CPU heavy: run via `spawn_blocking`).
@@ -74,12 +75,14 @@ fn unlock(row: &AccountRow, password: &str) -> AppResult<Unlocked> {
   let keys = vault::derive_keys(password, &row.kdf_salt)?;
   let secrets = vault::open_secrets(&keys.vault_key, &row.vault)?; // WrongPassword on failure
   let (identity_bytes, x25519) = secrets.decode()?;
+  // Legacy vaults have no data key: the password-derived key sealed their messages.
+  let db_key = secrets.data_key()?.unwrap_or(keys.db_key);
   let keypair = identity::decode_keypair(&identity_bytes)?;
 
   if keypair.public().to_peer_id().to_string() != row.peer_id {
     return Err(AppError::Internal("account data is inconsistent".into()));
   }
-  Ok(Unlocked { keypair, enc_secret: StaticSecret::from(x25519), db_key: keys.db_key })
+  Ok(Unlocked { keypair, enc_secret: StaticSecret::from(x25519), db_key })
 }
 
 /// Builds the `Core`, starts the network node and stores the session.
@@ -96,6 +99,7 @@ async fn start_session(state: &AppState, row: &AccountRow, unlocked: Unlocked) -
     enc_public,
     username: row.username.clone(),
     events: Events::new(state.app.clone()),
+    limits: Limits::default(),
   });
 
   let net_settings = state.db.with(|c| settings::load(c))?;
@@ -170,4 +174,24 @@ pub async fn logout(state: State<'_, AppState>) -> AppResult<()> {
     session.node().shutdown_and_wait().await;
   }
   Ok(())
+}
+
+/// @brief Changes the password. The old one must be correct; messages are not re-encrypted
+///        because they are sealed with the vault's data key, not with the password.
+#[tauri::command]
+pub async fn change_password(state: State<'_, AppState>, old_password: String, new_password: String) -> AppResult<()> {
+  state.session().await?; // must be logged in
+  validate_password(&new_password)?;
+  if old_password == new_password {
+    return Err(AppError::Invalid("The new password must be different from the current one".into()));
+  }
+  let row = state.db.with(|c| accounts::get(c))?.ok_or(AppError::NoAccount)?;
+
+  let (salt, vault_blob) = tokio::task::spawn_blocking(move || {
+    vault::change_password(&old_password, &new_password, &row.kdf_salt, &row.vault)
+  })
+    .await
+    .map_err(|e| AppError::Internal(e.to_string()))??;
+
+  state.db.with(|c| accounts::update_vault(c, &salt, &vault_blob))
 }

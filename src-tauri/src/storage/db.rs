@@ -22,6 +22,15 @@ impl Db {
     Ok(Self(Arc::new(Mutex::new(conn))))
   }
 
+  /// @brief A throw-away database in memory (unit tests).
+  #[cfg(test)]
+  pub fn open_in_memory() -> AppResult<Self> {
+    let conn = Connection::open_in_memory()?;
+    conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+    schema::migrate(&conn)?;
+    Ok(Self(Arc::new(Mutex::new(conn))))
+  }
+
   fn lock(&self) -> MutexGuard<'_, Connection> {
     // A panic while holding the lock must not brick the app: SQLite state is still consistent.
     self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner())

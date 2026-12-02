@@ -7,8 +7,11 @@
 //! This file holds the pieces both directions share: envelope sealing/opening,
 //! conversation ids, and the "catch up with a peer that just came online" routine.
 
+pub mod group_log;
+pub mod group_sync;
 pub mod inbound;
 pub mod outbound;
+pub mod ratelimit;
 
 use std::{
   sync::Arc,
@@ -16,7 +19,6 @@ use std::{
 };
 
 use libp2p::{ identity::PublicKey as IdentityPublic, PeerId };
-use rusqlite::Connection;
 use x25519_dalek::PublicKey as X25519Public;
 
 use crate::{
@@ -26,12 +28,12 @@ use crate::{
   network::{
     contact_code,
     node::NodeHandle,
-    protocol::{ GroupState, MemberInfo, Payload, SealedEnvelope },
+    protocol::{ MemberInfo, Payload, SealedEnvelope },
   },
   state::Core,
   storage::{
     contacts::{ self, ContactState },
-    groups::{ self, GroupMemberRow },
+    groups::GroupMemberRow,
     messages::{ self, MessageStatus },
   },
 };
@@ -149,13 +151,6 @@ pub fn member_row(info: &MemberInfo) -> GroupMemberRow {
   }
 }
 
-/// @brief Reads the full group description that is sent to other members.
-pub fn load_group_state(conn: &Connection, group_id: &str) -> AppResult<GroupState> {
-  let group = groups::get(conn, group_id)?.ok_or_else(|| AppError::NotFound("Group".into()))?;
-  let members = groups::members(conn, group_id)?.iter().map(member_info).collect();
-  Ok(GroupState { id: group.id, name: group.name, created_by: group.created_by, epoch: group.epoch, members })
-}
-
 // ---------------------------------------------------------------- reconnect catch-up
 
 /// @brief Runs whenever a peer connects: resend whatever could not be delivered while it was offline.
@@ -163,7 +158,7 @@ pub fn load_group_state(conn: &Connection, group_id: &str) -> AppResult<GroupSta
 /// - pending contact request  -> send it again
 /// - accepted but not told    -> send the acceptance
 /// - read receipts            -> deliver them
-/// - group changes            -> push the latest group state (if we are admin)
+/// - group changes            -> send the group op log to whoever is behind
 ///
 /// Every step is idempotent on the receiving side.
 pub async fn sync_peer(core: Arc<Core>, node: NodeHandle, peer: PeerId) {

@@ -143,6 +143,11 @@ pub fn merge_addrs(conn: &Connection, peer_id: &str, fresh: &[String]) -> AppRes
   Ok(())
 }
 
+/// @brief Number of contact requests waiting for the user's decision.
+pub fn count_pending_in(conn: &Connection) -> AppResult<i64> {
+  Ok(conn.query_row("SELECT COUNT(*) FROM contacts WHERE state = 'pending_in'", [], |r| r.get(0))?)
+}
+
 pub fn delete(conn: &Connection, peer_id: &str) -> AppResult<()> {
   conn.execute("DELETE FROM contacts WHERE peer_id = ?1", [peer_id])?;
   Ok(())

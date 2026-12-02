@@ -7,19 +7,19 @@ use futures::{ stream::FuturesUnordered, StreamExt };
 use libp2p::PeerId;
 use log::{ debug, error, warn };
 
-use super::{ load_group_state, member_info, seal, update_status };
+use super::{ group_sync, seal, update_status };
 use crate::{
   chat,
   error::{ AppError, AppResult },
   network::{
     addr,
     node::NodeHandle,
-    protocol::{ GroupState, MemberInfo, Payload, WireRequest, WireResponse },
+    protocol::{ Payload, WireRequest, WireResponse },
   },
   state::Core,
   storage::{
     contacts::{ self, Contact, ContactState },
-    groups::{ self, GroupMemberRow },
+    groups::{ self, GroupMemberRow, PeerRow },
     messages::{ self, Message, MessageStatus },
   },
 };
@@ -182,59 +182,56 @@ pub async fn flush_receipts(core: &Core, node: &NodeHandle, contact: &Contact) {
 
 // ---------------------------------------------------------------- groups
 
-async fn send_group_state(core: &Core, node: &NodeHandle, target: &MemberInfo, state: &GroupState) -> AppResult<()> {
-  let payload = Payload::GroupSync { group: state.clone() };
-  send_sealed(core, node, &target.peer_id, &target.enc_public, &target.addrs, &payload).await?;
-  // Remember the acknowledgement so we do not resend this epoch on the next reconnect.
-  core.db.with(|c| groups::set_member_synced(c, &state.id, &target.peer_id, state.epoch))
+/// @brief Sends the whole op log of a group to one peer and records their acknowledgement.
+///
+/// The revision is read BEFORE the log, so an op committed while we are sending keeps the peer
+/// marked as behind and is sent on the next round.
+async fn push_group(core: &Arc<Core>, node: &NodeHandle, group_id: &str, peer: &PeerRow) -> AppResult<()> {
+  let (rev, ops) = core.db.with(|c| {
+    let rev = groups::get(c, group_id)?.map_or(0, |g| g.rev);
+    Ok((rev, groups::ops(c, group_id)?))
+  })?;
+  for batch in group_sync::chunk(ops) {
+    let payload = Payload::GroupSync { group_id: group_id.to_string(), ops: batch };
+    send_sealed(core, node, &peer.peer_id, &peer.enc_public, &peer.addrs, &payload).await?;
+  }
+  core.db.with(|c| {
+    groups::set_peer_synced(c, group_id, &peer.peer_id, rev)?;
+    groups::prune_acked(c, group_id)
+  })
 }
 
-/// @brief Pushes a group state to all its members (fire and forget).
-/// @param extra Additional recipients that are no longer in the member list, e.g. someone
-///              who was just removed and needs to learn about it.
-pub fn broadcast_group_state(core: &Arc<Core>, node: &NodeHandle, state: &GroupState, extra: &[MemberInfo]) {
+/// @brief Pushes a group's log to everybody who is behind (fire and forget).
+///
+/// Failures are fine: `sync_groups_for_peer` retries whenever the peer connects, which also
+/// covers members who were removed or whom we left while they were offline.
+pub fn broadcast_group(core: &Arc<Core>, node: &NodeHandle, group_id: &str) {
   let me = core.peer_id.to_string();
-  let mut targets: Vec<MemberInfo> = state.members.clone();
-  for e in extra {
-    if !targets.iter().any(|t| t.peer_id == e.peer_id) {
-      targets.push(e.clone());
-    }
-  }
-  for target in targets.into_iter().filter(|t| t.peer_id != me) {
-    let (core, node, state) = (core.clone(), node.clone(), state.clone());
-    tauri::async_runtime::spawn(async move {
-      if let Err(err) = send_group_state(&core, &node, &target, &state).await {
-        // Not fatal: `sync_groups_for_peer` retries when the member connects.
-        debug!("group update for {} not delivered: {err}", target.peer_id);
-      }
-    });
-  }
-}
-
-/// @brief Admin catch-up: send the current group state to a member that missed it.
-pub async fn sync_groups_for_peer(core: &Arc<Core>, node: &NodeHandle, peer_id: &str) {
-  let me = core.peer_id.to_string();
-  let group_ids = core.db.with(|c| groups::unsynced_for_peer(c, &me, peer_id)).unwrap_or_default();
-
-  for group_id in group_ids {
-    let loaded = core.db.with(|c| Ok((load_group_state(c, &group_id)?, groups::member(c, &group_id, peer_id)?)));
-    let Ok((state, Some(member))) = loaded else { continue };
-    if let Err(err) = send_group_state(core, node, &member_info(&member), &state).await {
-      debug!("group catch-up for {peer_id} failed: {err}");
-    }
-  }
-}
-
-/// @brief Tells every other member that we left (fire and forget).
-pub fn broadcast_group_leave(core: &Arc<Core>, node: &NodeHandle, group_id: &str, members: Vec<GroupMemberRow>) {
-  let me = core.peer_id.to_string();
-  for member in members.into_iter().filter(|m| m.peer_id != me) {
+  let targets = core.db.with(|c| match groups::get(c, group_id)? {
+    Some(group) if group_sync::should_push(c, &me, &group)? => groups::unsynced_peers(c, group_id),
+    _ => Ok(Vec::new()),
+  });
+  for peer in targets.unwrap_or_default() {
     let (core, node, group_id) = (core.clone(), node.clone(), group_id.to_string());
     tauri::async_runtime::spawn(async move {
-      let payload = Payload::GroupLeave { group_id };
-      if let Err(err) = send_sealed(&core, &node, &member.peer_id, &member.enc_public, &member.addrs, &payload).await {
-        debug!("leave notice for {} not delivered: {err}", member.peer_id);
+      if let Err(err) = push_group(&core, &node, &group_id, &peer).await {
+        debug!("group update for {} not delivered: {err}", peer.peer_id);
       }
     });
+  }
+}
+
+/// @brief Catch-up when a peer connects: send every group log they have not acknowledged.
+pub async fn sync_groups_for_peer(core: &Arc<Core>, node: &NodeHandle, peer_id: &str) {
+  let me = core.peer_id.to_string();
+  let behind = core.db.with(|c| groups::unsynced_for_peer(c, peer_id)).unwrap_or_default();
+  for (group, peer) in behind {
+    let allowed = core.db.with(|c| group_sync::should_push(c, &me, &group)).unwrap_or(false);
+    if !allowed {
+      continue;
+    }
+    if let Err(err) = push_group(core, node, &group.id, &peer).await {
+      debug!("group catch-up for {peer_id} failed: {err}");
+    }
   }
 }

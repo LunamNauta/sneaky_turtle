@@ -1,51 +1,45 @@
 //! @file groups.rs
 //! @brief Create and manage groups.
 //!
-//! Every mutating command follows the same shape:
-//!   1. check that we are an admin (inside the DB transaction),
-//!   2. change our local copy and bump the group `epoch`,
-//!   3. push the new state to all members (`outbound::broadcast_group_state`).
-//! Receivers apply it only if the epoch is newer and the sender is an admin
-//! in their own copy (see `chat::inbound::on_group_sync`).
+//! A group is a signed log of changes (see `chat::group_log`). Every mutating command:
+//!   1. checks, inside the DB transaction, that the change is allowed (clear error messages),
+//!   2. appends one signed op via `group_sync::commit_local`, which replays the log and
+//!      refuses anything the replay would not accept,
+//!   3. pushes the log to everybody who is behind (`outbound::broadcast_group`). Peers that are
+//!      offline - including removed members and people we left - get it when they reconnect.
+//! Two admins editing at the same time no longer clash: both ops stay in the log and every
+//! device replays them in the same order.
 
 use rusqlite::Connection;
 use tauri::State;
 use uuid::Uuid;
 
 use crate::{
-  chat::{ self, now_ms, outbound },
+  chat::{ group_log::{ clean_name, MAX_GROUP_MEMBERS, MAX_GROUP_NAME_CHARS }, group_sync, outbound },
   crypto::identity,
   dto::{ self, GroupDetailDto },
   error::{ AppError, AppResult },
   events,
-  state::{ AppState, Core },
+  network::protocol::{ MemberInfo, OpKind },
+  state::{ AppState, Core, Session },
   storage::{
     contacts::{ self, Contact, ContactState },
-    groups::{ self, Group, GroupMemberRow },
+    groups::{ self, Group },
   },
 };
 
-const MAX_NAME_CHARS: usize = 64;
-const MAX_MEMBERS: usize = 256;
-
-fn clean_name(name: &str) -> AppResult<String> {
-  let cleaned: String = name.trim().chars().filter(|c| !c.is_control()).collect();
-  let len = cleaned.chars().count();
-  if len == 0 || len > MAX_NAME_CHARS {
-    return Err(AppError::Invalid(format!("Group name must be 1 to {MAX_NAME_CHARS} characters")));
-  }
-  Ok(cleaned)
+fn valid_name(name: &str) -> AppResult<String> {
+  clean_name(name).ok_or_else(|| AppError::Invalid(format!("Group name must be 1 to {MAX_GROUP_NAME_CHARS} characters")))
 }
 
-fn member_from_contact(c: &Contact) -> GroupMemberRow {
-  GroupMemberRow {
+fn member_from_contact(c: &Contact) -> MemberInfo {
+  MemberInfo {
     peer_id: c.peer_id.clone(),
-    display_name: c.display_name.clone(),
+    name: c.display_name.clone(),
     identity_public: c.identity_public.clone(),
     enc_public: c.enc_public.clone(),
     addrs: c.addrs.clone(),
     is_admin: false,
-    synced_epoch: 0,
   }
 }
 
@@ -68,12 +62,10 @@ fn require_admin(conn: &Connection, me: &str, group_id: &str) -> AppResult<Group
   Ok(group)
 }
 
-/// Shared tail of every admin command: distribute the new state and refresh the UI.
-fn publish(core: &Core, session: &crate::state::Session, group_id: &str, extra: &[crate::network::protocol::MemberInfo]) -> AppResult<()> {
-  let state = core.db.with(|c| chat::load_group_state(c, group_id))?;
-  outbound::broadcast_group_state(&session.core, &session.node(), &state, extra);
+/// Shared tail of every command: distribute the log and refresh the UI.
+fn publish(core: &Core, session: &Session, group_id: &str) {
+  outbound::broadcast_group(&session.core, &session.node(), group_id);
   core.events.signal(events::GROUPS_CHANGED);
-  Ok(())
 }
 
 #[tauri::command]
@@ -82,46 +74,37 @@ pub async fn create_group(state: State<'_, AppState>, name: String, members: Vec
   let core = &session.core;
   let node = session.node();
 
-  let name = clean_name(&name)?;
+  let name = valid_name(&name)?;
   let mut selected = members;
   selected.sort();
   selected.dedup();
   if selected.is_empty() {
     return Err(AppError::Invalid("Pick at least one contact".into()));
   }
-  if selected.len() + 1 > MAX_MEMBERS {
-    return Err(AppError::Invalid(format!("A group can have at most {MAX_MEMBERS} members")));
+  if selected.len() + 1 > MAX_GROUP_MEMBERS {
+    return Err(AppError::Invalid(format!("A group can have at most {MAX_GROUP_MEMBERS} members")));
   }
 
   let me = core.peer_id.to_string();
   let group_id = Uuid::new_v4().to_string();
-  let my_row = GroupMemberRow {
+  let mine = MemberInfo {
     peer_id: me.clone(),
-    display_name: core.username.clone(),
+    name: core.username.clone(),
     identity_public: identity::encode_public(&core.keypair.public()),
     enc_public: core.enc_public.as_bytes().to_vec(),
     addrs: node.advertised_addrs(),
     is_admin: true,
-    synced_epoch: 1,
   };
 
   core.db.with_tx(|tx| {
-    groups::insert(tx, &Group {
-      id: group_id.clone(),
-      name: name.clone(),
-      created_by: me.clone(),
-      epoch: 1,
-      active: true,
-      created_at: now_ms(),
-    })?;
-    groups::add_member(tx, &group_id, &my_row)?;
+    let mut everyone = vec![mine.clone()];
     for peer in &selected {
-      groups::add_member(tx, &group_id, &member_from_contact(&accepted_contact(tx, peer)?))?;
+      everyone.push(member_from_contact(&accepted_contact(tx, peer)?));
     }
-    Ok(())
+    group_sync::create_local(tx, &core.keypair, &me, &group_id, &name, everyone)
   })?;
 
-  publish(core, &session, &group_id, &[])?;
+  publish(core, &session, &group_id);
   dto::group_detail(core, &node, &group_id)
 }
 
@@ -135,16 +118,15 @@ pub async fn get_group(state: State<'_, AppState>, group_id: String) -> AppResul
 pub async fn rename_group(state: State<'_, AppState>, group_id: String, name: String) -> AppResult<()> {
   let session = state.session().await?;
   let core = &session.core;
-  let name = clean_name(&name)?;
+  let name = valid_name(&name)?;
   let me = core.peer_id.to_string();
 
   core.db.with_tx(|tx| {
     require_admin(tx, &me, &group_id)?;
-    groups::rename(tx, &group_id, &name)?;
-    groups::bump_epoch(tx, &group_id)?;
-    Ok(())
+    group_sync::commit_local(tx, &core.keypair, &me, &group_id, OpKind::Rename { name: name.clone() })
   })?;
-  publish(core, &session, &group_id, &[])
+  publish(core, &session, &group_id);
+  Ok(())
 }
 
 #[tauri::command]
@@ -159,15 +141,16 @@ pub async fn add_group_members(state: State<'_, AppState>, group_id: String, mem
       if groups::is_member(tx, &group_id, peer)? {
         continue;
       }
-      if groups::members(tx, &group_id)?.len() >= MAX_MEMBERS {
-        return Err(AppError::Invalid(format!("A group can have at most {MAX_MEMBERS} members")));
+      if groups::members(tx, &group_id)?.len() >= MAX_GROUP_MEMBERS {
+        return Err(AppError::Invalid(format!("A group can have at most {MAX_GROUP_MEMBERS} members")));
       }
-      groups::add_member(tx, &group_id, &member_from_contact(&accepted_contact(tx, peer)?))?;
+      let member = member_from_contact(&accepted_contact(tx, peer)?);
+      group_sync::commit_local(tx, &core.keypair, &me, &group_id, OpKind::AddMember { member })?;
     }
-    groups::bump_epoch(tx, &group_id)?;
     Ok(())
   })?;
-  publish(core, &session, &group_id, &[])
+  publish(core, &session, &group_id);
+  Ok(())
 }
 
 #[tauri::command]
@@ -176,19 +159,19 @@ pub async fn remove_group_member(state: State<'_, AppState>, group_id: String, p
   let core = &session.core;
   let me = core.peer_id.to_string();
 
-  let removed = core.db.with_tx(|tx| {
+  core.db.with_tx(|tx| {
     require_admin(tx, &me, &group_id)?;
     if peer_id == me {
       return Err(AppError::Invalid("Use \"Leave group\" to remove yourself".into()));
     }
-    let row = groups::member(tx, &group_id, &peer_id)?.ok_or_else(|| AppError::NotFound("Member".into()))?;
-    groups::remove_member(tx, &group_id, &peer_id)?;
-    groups::bump_epoch(tx, &group_id)?;
-    Ok(chat::member_info(&row))
+    if !groups::is_member(tx, &group_id, &peer_id)? {
+      return Err(AppError::NotFound("Member".into()));
+    }
+    // The removed person stays in the group's audience until they acknowledge, even while offline.
+    group_sync::commit_local(tx, &core.keypair, &me, &group_id, OpKind::RemoveMember { peer_id: peer_id.clone() })
   })?;
-
-  // The removed person is no longer in the member list, so address them explicitly.
-  publish(core, &session, &group_id, &[removed])
+  publish(core, &session, &group_id);
+  Ok(())
 }
 
 #[tauri::command]
@@ -199,44 +182,42 @@ pub async fn set_group_admin(state: State<'_, AppState>, group_id: String, peer_
 
   core.db.with_tx(|tx| {
     require_admin(tx, &me, &group_id)?;
-    if !groups::is_member(tx, &group_id, &peer_id)? {
-      return Err(AppError::NotFound("Member".into()));
-    }
-    if !is_admin {
+    let target = groups::member(tx, &group_id, &peer_id)?.ok_or_else(|| AppError::NotFound("Member".into()))?;
+    if !is_admin && target.is_admin {
       let admins = groups::members(tx, &group_id)?.iter().filter(|m| m.is_admin).count();
-      let target_is_admin = groups::member(tx, &group_id, &peer_id)?.map_or(false, |m| m.is_admin);
-      if target_is_admin && admins <= 1 {
+      if admins <= 1 {
         return Err(AppError::Invalid("A group needs at least one admin".into()));
       }
     }
-    groups::set_admin(tx, &group_id, &peer_id, is_admin)?;
-    groups::bump_epoch(tx, &group_id)?;
-    Ok(())
+    group_sync::commit_local(tx, &core.keypair, &me, &group_id, OpKind::SetAdmin { peer_id: peer_id.clone(), is_admin })
   })?;
-  publish(core, &session, &group_id, &[])
+  publish(core, &session, &group_id);
+  Ok(())
 }
 
 /// @brief Leaves a group. History stays readable but nothing can be sent any more.
+///
+/// The leave is an op like any other. Members who are offline now hear about it when we next
+/// connect to them (or via another member), so a missed notice is no longer lost.
 #[tauri::command]
 pub async fn leave_group(state: State<'_, AppState>, group_id: String) -> AppResult<()> {
   let session = state.session().await?;
   let core = &session.core;
+  let me = core.peer_id.to_string();
 
-  let members = core.db.with(|c| {
-    let group = groups::get(c, &group_id)?.ok_or_else(|| AppError::NotFound("Group".into()))?;
+  core.db.with_tx(|tx| {
+    let group = groups::get(tx, &group_id)?.ok_or_else(|| AppError::NotFound("Group".into()))?;
     if !group.active {
       return Err(AppError::Invalid("You already left this group".into()));
     }
-    groups::members(c, &group_id)
+    group_sync::commit_local(tx, &core.keypair, &me, &group_id, OpKind::Leave)
   })?;
-
-  outbound::broadcast_group_leave(core, &session.node(), &group_id, members);
-  core.db.with(|c| groups::set_active(c, &group_id, false))?;
-  core.events.signal(events::GROUPS_CHANGED);
+  publish(core, &session, &group_id);
   Ok(())
 }
 
-/// @brief Removes an inactive group and its history from this device.
+/// @brief Removes an inactive group and its history from this device. If some members have not
+///        yet been told that we left, the group is only hidden until they have.
 #[tauri::command]
 pub async fn delete_group(state: State<'_, AppState>, group_id: String) -> AppResult<()> {
   let session = state.session().await?;
@@ -246,7 +227,7 @@ pub async fn delete_group(state: State<'_, AppState>, group_id: String) -> AppRe
     if group.active {
       return Err(AppError::Invalid("Leave the group before deleting it".into()));
     }
-    groups::delete(tx, &group_id)
+    groups::discard(tx, &group_id)
   })?;
   core.events.signal(events::GROUPS_CHANGED);
   Ok(())

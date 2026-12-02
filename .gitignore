@@ -8,3 +8,9 @@
 *.njsproj
 *.sln
 *.sw?
+
+# Rust build artifacts
+target/
+
+# Tauri build output
+src-tauri/target/

@@ -40,6 +40,12 @@ pub fn get(conn: &Connection) -> AppResult<Option<AccountRow>> {
   Ok(row)
 }
 
+/// @brief Replaces the salt and vault in one statement (password change).
+pub fn update_vault(conn: &Connection, salt: &[u8], vault: &[u8]) -> AppResult<()> {
+  conn.execute("UPDATE account SET kdf_salt = ?1, vault = ?2 WHERE id = 1", params![salt, vault])?;
+  Ok(())
+}
+
 /// @brief Stores the account. Fails if one already exists (primary key).
 pub fn insert(conn: &Connection, row: &AccountRow) -> AppResult<()> {
   conn.execute(

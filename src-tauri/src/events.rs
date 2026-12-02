@@ -40,17 +40,25 @@ pub struct PresenceEvent {
 /// @brief Thin wrapper around the Tauri `AppHandle` used to emit events.
 #[derive(Clone)]
 pub struct Events {
-  app: AppHandle,
+  /// `None` only in unit tests, where there is no running Tauri app.
+  app: Option<AppHandle>,
 }
 
 impl Events {
   pub fn new(app: AppHandle) -> Self {
-    Self { app }
+    Self { app: Some(app) }
+  }
+
+  /// @brief An event sink that drops everything (unit tests).
+  #[cfg(test)]
+  pub fn disabled() -> Self {
+    Self { app: None }
   }
 
   /// @brief Emits an event; failures are only logged because the UI may be closed.
   pub fn emit<S: Serialize + Clone>(&self, event: &str, payload: S) {
-    if let Err(err) = self.app.emit(event, payload) {
+    let Some(app) = &self.app else { return };
+    if let Err(err) = app.emit(event, payload) {
       log::warn!("could not emit '{event}': {err}");
     }
   }

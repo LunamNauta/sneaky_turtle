@@ -8,7 +8,7 @@
 use rusqlite::Connection;
 
 /// Schema version this build expects.
-pub const LATEST_VERSION: i64 = 1;
+pub const LATEST_VERSION: i64 = 2;
 
 const V1: &str = r#"
 BEGIN;
@@ -77,13 +77,72 @@ CREATE TABLE settings (
 COMMIT;
 "#;
 
+/// V2: groups become a signed op log (see `chat::group_log`).
+///  - `groups.rev`   counts local changes of the log; `group_peers.synced_rev` records the
+///                   `rev` a peer last acknowledged, so we know whom we still owe an update.
+///  - `groups.hidden` the user deleted the group but leave/removal notices are still owed.
+///  - `group_peers`  everybody who must hear about changes: current members AND people who were
+///                   removed (or whom we left) until they acknowledged it.
+///  - Groups from V1 have no signed history, so they are frozen: readable, no longer synced.
+const V2: &str = r#"
+BEGIN;
+ALTER TABLE groups ADD COLUMN rev    INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE groups ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0;
+UPDATE groups SET active = 0;
+
+CREATE TABLE group_ops (
+  group_id  TEXT    NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
+  op_id     TEXT    NOT NULL,
+  lamport   INTEGER NOT NULL,
+  actor     TEXT    NOT NULL,
+  body      BLOB    NOT NULL,   -- JSON of OpKind, exactly as signed
+  signature BLOB    NOT NULL,
+  PRIMARY KEY (group_id, op_id)
+);
+
+CREATE TABLE group_peers (
+  group_id   TEXT    NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
+  peer_id    TEXT    NOT NULL,
+  enc_public BLOB    NOT NULL,
+  addrs      TEXT    NOT NULL DEFAULT '[]',
+  synced_rev INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (group_id, peer_id)
+);
+COMMIT;
+"#;
+
 /// @brief Brings the database up to `LATEST_VERSION`.
 pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
   let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
   if version < 1 {
     conn.execute_batch(V1)?;
   }
-  // if version < 2 { conn.execute_batch(V2)?; }
+  if version < 2 {
+    conn.execute_batch(V2)?;
+  }
+  // if version < 3 { conn.execute_batch(V3)?; }
   conn.pragma_update(None, "user_version", LATEST_VERSION)?;
   Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn upgrading_a_v1_database_freezes_its_groups_and_adds_the_log_tables() {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch(V1).unwrap();
+    conn.pragma_update(None, "user_version", 1).unwrap();
+    conn.execute("INSERT INTO groups (id, name, created_by, epoch, active, created_at) VALUES ('g', 'Old', 'p', 3, 1, 0)", []).unwrap();
+
+    migrate(&conn).unwrap();
+
+    let (active, rev): (i64, i64) = conn.query_row("SELECT active, rev FROM groups WHERE id = 'g'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+    assert_eq!((active, rev), (0, 0), "a V1 group has no signed history, so it is read-only");
+    conn.execute("INSERT INTO group_ops VALUES ('g', 'o', 1, 'p', x'00', x'00')", []).unwrap();
+    conn.execute("INSERT INTO group_peers (group_id, peer_id, enc_public) VALUES ('g', 'q', x'00')", []).unwrap();
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+    assert_eq!(version, LATEST_VERSION);
+  }
 }

@@ -14,6 +14,7 @@ use tauri::AppHandle;
 use x25519_dalek::{ PublicKey as X25519Public, StaticSecret };
 
 use crate::{
+  chat::ratelimit::Limits,
   crypto::vault::FieldCipher,
   error::{ AppError, AppResult },
   events::Events,
@@ -35,6 +36,8 @@ pub struct Core {
   pub peer_id: PeerId,
   pub username: String,
   pub events: Events,
+  /// Abuse protection for requests from strangers.
+  pub limits: Limits,
 }
 
 /// @brief An unlocked account together with its running network node.

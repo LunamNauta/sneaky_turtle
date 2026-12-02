@@ -21,6 +21,9 @@ pub mod network;
 pub mod state;
 pub mod storage;
 
+#[cfg(test)]
+mod testutil;
+
 use tauri::Manager;
 
 /// @brief Builds and runs the Tauri application (desktop and mobile).
@@ -52,6 +55,7 @@ pub fn run() {
       commands::account::create_account,
       commands::account::login,
       commands::account::logout,
+      commands::account::change_password,
       commands::contacts::get_my_contact_code,
       commands::contacts::preview_contact_code,
       commands::contacts::add_contact,

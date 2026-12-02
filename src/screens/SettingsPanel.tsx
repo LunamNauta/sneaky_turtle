@@ -27,6 +27,10 @@ export function SettingsPanel() {
   const toast = useApp((s) => s.toast);
 
   const [theme, setTheme] = useState<ThemeName>(loadTheme());
+  const [oldPw, setOldPw] = useState('');
+  const [newPw, setNewPw] = useState('');
+  const [newPw2, setNewPw2] = useState('');
+  const [changingPw, setChangingPw] = useState(false);
   const [status, setStatus] = useState<NetworkStatus | null>(null);
   const [port, setPort] = useState('41337');
   const [external, setExternal] = useState('');
@@ -82,6 +86,25 @@ export function SettingsPanel() {
       toast(errorText(error), 'error');
     } finally {
       setSaving(false);
+    }
+  };
+
+  const changePassword = async () => {
+    if (newPw !== newPw2) {
+      toast('The new passwords do not match');
+      return;
+    }
+    setChangingPw(true);
+    try {
+      await api.changePassword(oldPw, newPw);
+      setOldPw('');
+      setNewPw('');
+      setNewPw2('');
+      toast('Password changed');
+    } catch (e) {
+      toast(errorText(e));
+    } finally {
+      setChangingPw(false);
     }
   };
 
@@ -195,8 +218,27 @@ export function SettingsPanel() {
           <p className="hint">
             Messages are encrypted for the recipient and signed by you before they leave this device,
             on top of libp2p's encrypted transport. Message text is stored encrypted with a key
-            derived from your password.
+            that is stored inside your encrypted account, so changing your password does not
+            affect your history.
           </p>
+          <label className="field">
+            <span className="label">Current password</span>
+            <input type="password" autoComplete="current-password" value={oldPw}
+              onChange={(e) => setOldPw(e.target.value)} />
+          </label>
+          <label className="field">
+            <span className="label">New password (8-128 characters)</span>
+            <input type="password" autoComplete="new-password" value={newPw}
+              onChange={(e) => setNewPw(e.target.value)} />
+          </label>
+          <label className="field">
+            <span className="label">Repeat new password</span>
+            <input type="password" autoComplete="new-password" value={newPw2}
+              onChange={(e) => setNewPw2(e.target.value)} />
+          </label>
+          <button className="btn" disabled={changingPw || !oldPw || !newPw} onClick={changePassword}>
+            {changingPw ? 'Changing…' : 'Change password'}
+          </button>
           <button className="btn btn-danger" onClick={logout}>
             <Icon name="logout" size={18} /> Lock and log out
           </button>

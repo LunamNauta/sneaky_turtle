@@ -11,7 +11,7 @@ use std::sync::Arc;
 use libp2p::{ identity::PublicKey as IdentityPublic, PeerId };
 use log::warn;
 
-use super::{ dm_conv, grp_conv, member_row, now_ms };
+use super::{ dm_conv, group_sync, grp_conv, now_ms, outbound, ratelimit };
 use crate::{
   chat,
   crypto::identity,
@@ -21,18 +21,16 @@ use crate::{
   network::{
     contact_code::{ self, ContactCode },
     node::NodeHandle,
-    protocol::{ GroupState, Payload, SealedEnvelope, WireRequest, WireResponse, MAX_MESSAGE_CHARS },
+    protocol::{ GroupOp, Payload, SealedEnvelope, WireRequest, WireResponse, MAX_MESSAGE_CHARS },
   },
   state::Core,
   storage::{
     contacts::{ self, Contact, ContactState },
-    groups::{ self, Group },
+    groups::{ self },
     messages::{ self, Message, MessageStatus },
   },
 };
 
-const MAX_GROUP_NAME_CHARS: usize = 64;
-const MAX_GROUP_MEMBERS: usize = 256;
 
 /// @brief Entry point: processes one request and produces the reply.
 /// @param peer The authenticated remote peer (verified by libp2p's Noise handshake).
@@ -40,7 +38,7 @@ pub fn handle(core: &Arc<Core>, node: &NodeHandle, peer: PeerId, request: WireRe
   let result = match request {
     WireRequest::ContactRequest { code } => on_contact_request(core, node, &peer, &code),
     WireRequest::ContactAccept { code } => on_contact_accept(core, &peer, &code),
-    WireRequest::Sealed(envelope) => on_sealed(core, &peer, envelope),
+    WireRequest::Sealed(envelope) => on_sealed(core, node, &peer, envelope),
   };
 
   match result {
@@ -67,7 +65,30 @@ fn ensure_same_keys(existing: &Contact, parsed: &ContactCode) -> AppResult<()> {
   Ok(())
 }
 
+/// Most unanswered contact requests we keep. Beyond this, strangers are turned away until
+/// the user clears the list, so nobody can grow the database or the UI badge without bound.
+const MAX_PENDING_REQUESTS: i64 = 100;
+
 fn on_contact_request(core: &Arc<Core>, node: &NodeHandle, peer: &PeerId, code: &str) -> AppResult<()> {
+  let id = peer.to_string();
+  let existing = core.db.with(|c| contacts::get(c, &id))?;
+
+  // Abuse protection. People we already added (or are adding) are exempt: they are in the
+  // middle of the handshake and legitimately re-send it on every reconnect. Everybody else is
+  // a stranger, and a stranger is checked BEFORE any signature work or database write.
+  let mid_handshake = matches!(existing.as_ref().map(|c| c.state), Some(ContactState::Accepted | ContactState::PendingOut));
+  if !mid_handshake {
+    if let Err(wait) = core.limits.contact_requests.check(&id) {
+      return Err(AppError::Invalid(format!(
+        "Too many contact requests. Please try again in {}",
+        ratelimit::describe_wait(wait)
+      )));
+    }
+    if existing.is_none() && core.db.with(|c| contacts::count_pending_in(c))? >= MAX_PENDING_REQUESTS {
+      return Err(AppError::Invalid("This person cannot accept new contact requests right now".into()));
+    }
+  }
+
   let parsed = contact_code::decode(code)?;
   if parsed.peer_id != *peer {
     return Err(AppError::Invalid("The contact code does not belong to the sender".into()));
@@ -75,9 +96,8 @@ fn on_contact_request(core: &Arc<Core>, node: &NodeHandle, peer: &PeerId, code: 
   if parsed.peer_id == core.peer_id {
     return Err(AppError::Invalid("You cannot add yourself".into()));
   }
-  let id = peer.to_string();
 
-  match core.db.with(|c| contacts::get(c, &id))? {
+  match existing {
     None => {
       // A stranger asked to connect: park it until the user decides (Usecase-003 step 7).
       let contact = Contact {
@@ -150,7 +170,7 @@ fn lookup_identity(core: &Core, peer_id: &str) -> AppResult<IdentityPublic> {
   Ok(identity::decode_public(&bytes)?)
 }
 
-fn on_sealed(core: &Arc<Core>, peer: &PeerId, envelope: SealedEnvelope) -> AppResult<()> {
+fn on_sealed(core: &Arc<Core>, node: &NodeHandle, peer: &PeerId, envelope: SealedEnvelope) -> AppResult<()> {
   let sender = peer.to_string();
   // No forwarding in v1: whoever signs must be the one talking to us.
   if envelope.sender != sender {
@@ -163,8 +183,7 @@ fn on_sealed(core: &Arc<Core>, peer: &PeerId, envelope: SealedEnvelope) -> AppRe
     Payload::Direct { id, body } => on_direct(core, &sender, id, body),
     Payload::GroupMessage { id, group_id, body } => on_group_message(core, &sender, id, group_id, body),
     Payload::ReadReceipt { ids } => on_read_receipt(core, &sender, ids),
-    Payload::GroupSync { group } => on_group_sync(core, &sender, group),
-    Payload::GroupLeave { group_id } => on_group_leave(core, &sender, &group_id),
+    Payload::GroupSync { group_id, ops } => on_group_sync(core, node, &sender, &group_id, &ops),
   }
 }
 
@@ -228,78 +247,102 @@ fn on_read_receipt(core: &Core, sender: &str, ids: Vec<String>) -> AppResult<()>
   Ok(())
 }
 
-fn clean_group_name(name: &str) -> AppResult<String> {
-  let cleaned: String = name.trim().chars().filter(|c| !c.is_control()).collect();
-  if cleaned.is_empty() || cleaned.chars().count() > MAX_GROUP_NAME_CHARS {
-    return Err(AppError::Invalid("Invalid group name".into()));
-  }
-  Ok(cleaned)
-}
-
-/// Applies a group invitation or an admin's update.
-///
-/// - Unknown group: accepted only from an accepted contact who is the group's creator
-///   and only if we are listed as a member.
-/// - Known group: accepted only if its epoch is newer AND the sender is an admin in
-///   OUR copy of the group (so a removed admin cannot keep editing).
-fn on_group_sync(core: &Core, sender: &str, incoming: GroupState) -> AppResult<()> {
+/// Merges group ops from a peer (see `group_sync::merge_remote` for the acceptance rules).
+fn on_group_sync(core: &Arc<Core>, node: &NodeHandle, sender: &str, group_id: &str, ops: &[GroupOp]) -> AppResult<()> {
   let me = core.peer_id.to_string();
-  let name = clean_group_name(&incoming.name)?;
-  if incoming.members.is_empty() || incoming.members.len() > MAX_GROUP_MEMBERS || incoming.id.is_empty() || incoming.id.len() > 64 {
-    return Err(AppError::Invalid("Invalid group".into()));
+  let changed = core.db.with_tx(|tx| group_sync::merge_remote(tx, &me, sender, group_id, ops))?;
+  if changed {
+    core.events.signal(events::GROUPS_CHANGED);
+    // Pass the news on to everybody who has not seen it (including the sender if they lack ours).
+    outbound::broadcast_group(core, node, group_id);
   }
-  let rows: Vec<_> = incoming.members.iter().map(member_row).collect();
-  let i_am_member = incoming.members.iter().any(|m| m.peer_id == me);
-
-  core.db.with_tx(|tx| {
-    match groups::get(tx, &incoming.id)? {
-      None => {
-        let inviter = contacts::get(tx, sender)?;
-        if !matches!(inviter, Some(ref c) if c.state == ContactState::Accepted) {
-          return Err(AppError::Invalid("Group invitations are only accepted from contacts".into()));
-        }
-        if incoming.created_by != sender || !i_am_member {
-          return Err(AppError::Invalid("Invalid group invitation".into()));
-        }
-        groups::insert(tx, &Group {
-          id: incoming.id.clone(),
-          name: name.clone(),
-          created_by: incoming.created_by.clone(),
-          epoch: incoming.epoch,
-          active: true,
-          created_at: now_ms(),
-        })?;
-        groups::replace_members(tx, &incoming.id, &rows)?;
-      }
-      Some(existing) => {
-        if incoming.epoch <= existing.epoch {
-          return Ok(()); // stale or duplicate: acknowledge without changing anything
-        }
-        let sender_is_admin = groups::member(tx, &incoming.id, sender)?.map_or(false, |m| m.is_admin);
-        if !sender_is_admin {
-          return Err(AppError::Invalid("Only group admins can change a group".into()));
-        }
-        groups::set_name_epoch(tx, &incoming.id, &name, incoming.epoch)?;
-        groups::replace_members(tx, &incoming.id, &rows)?;
-        groups::set_active(tx, &incoming.id, i_am_member)?; // not listed any more = removed
-      }
-    }
-    Ok(())
-  })?;
-
-  core.events.signal(events::GROUPS_CHANGED);
   Ok(())
 }
 
-/// A member left: drop them from our copy and make sure an admin remains.
-fn on_group_leave(core: &Core, sender: &str, group_id: &str) -> AppResult<()> {
-  core.db.with_tx(|tx| {
-    if groups::get(tx, group_id)?.is_none() || !groups::is_member(tx, group_id, sender)? {
-      return Err(AppError::Invalid("Not a member of this group".into()));
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use crate::testutil::test_core;
+
+  fn request(from: &Arc<Core>) -> WireRequest {
+    WireRequest::ContactRequest { code: chat::build_contact_code(from, &[]).unwrap() }
+  }
+
+  fn rejected(response: &WireResponse) -> Option<&str> {
+    match response {
+      WireResponse::Rejected(reason) => Some(reason),
+      WireResponse::Ack => None,
     }
-    groups::remove_member(tx, group_id, sender)?;
-    groups::ensure_admin(tx, group_id)
-  })?;
-  core.events.signal(events::GROUPS_CHANGED);
-  Ok(())
+  }
+
+  #[test]
+  fn stranger_request_is_parked_as_pending() {
+    let (me, alice) = (test_core("me"), test_core("alice"));
+    let node = NodeHandle::offline();
+    assert!(matches!(handle(&me, &node, alice.peer_id, request(&alice)), WireResponse::Ack));
+    let stored = me.db.with(|c| contacts::get(c, &alice.peer_id.to_string())).unwrap().unwrap();
+    assert_eq!(stored.state, ContactState::PendingIn);
+  }
+
+  #[test]
+  fn one_stranger_cannot_flood_us() {
+    let (me, spammer) = (test_core("me"), test_core("spammer"));
+    let node = NodeHandle::offline();
+    for _ in 0..6 {
+      assert!(matches!(handle(&me, &node, spammer.peer_id, request(&spammer)), WireResponse::Ack));
+    }
+    let seventh = handle(&me, &node, spammer.peer_id, request(&spammer));
+    assert!(rejected(&seventh).unwrap().contains("Too many contact requests"));
+  }
+
+  #[test]
+  fn many_identities_hit_the_global_limit() {
+    let me = test_core("me");
+    let node = NodeHandle::offline();
+    for _ in 0..30 {
+      let stranger = test_core("s");
+      assert!(matches!(handle(&me, &node, stranger.peer_id, request(&stranger)), WireResponse::Ack));
+    }
+    let late = test_core("late");
+    assert!(rejected(&handle(&me, &node, late.peer_id, request(&late))).is_some());
+  }
+
+  #[test]
+  fn full_inbox_turns_new_strangers_away_but_not_known_contacts() {
+    let me = test_core("me");
+    let node = NodeHandle::offline();
+    me.db
+      .with_tx(|tx| {
+        for i in 0..MAX_PENDING_REQUESTS {
+          tx.execute(
+            "INSERT INTO contacts (peer_id, display_name, identity_public, enc_public, state, created_at)
+             VALUES (?1, 'x', x'00', x'00', 'pending_in', 0)",
+            [format!("filler-{i}")],
+          )?;
+        }
+        Ok(())
+      })
+      .unwrap();
+
+    let stranger = test_core("stranger");
+    let reason = handle(&me, &node, stranger.peer_id, request(&stranger));
+    assert!(rejected(&reason).unwrap().contains("cannot accept new contact requests"));
+
+    // Someone we are already adding is never blocked by the limiter or the cap.
+    let friend = test_core("friend");
+    let pending_out = Contact {
+      peer_id: friend.peer_id.to_string(),
+      display_name: "friend".into(),
+      identity_public: identity::encode_public(&friend.keypair.public()),
+      enc_public: friend.enc_public.as_bytes().to_vec(),
+      addrs: vec![],
+      state: ContactState::PendingOut,
+      accept_notified: true,
+      created_at: 0,
+    };
+    me.db.with(|c| contacts::insert(c, &pending_out)).unwrap();
+    for _ in 0..10 {
+      assert!(matches!(handle(&me, &node, friend.peer_id, request(&friend)), WireResponse::Ack));
+    }
+  }
 }
