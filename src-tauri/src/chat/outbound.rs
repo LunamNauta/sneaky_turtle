@@ -11,6 +11,7 @@ use super::{ group_sync, seal, update_status };
 use crate::{
   chat,
   error::{ AppError, AppResult },
+  events::{ self, StatusEvent },
   network::{
     addr,
     node::NodeHandle,
@@ -88,8 +89,10 @@ async fn deliver_direct(core: &Core, node: &NodeHandle, msg: &Message, peer_id: 
 
 /// @brief Group messages are fanned out: one separately encrypted copy per member.
 ///
-/// The message turns `delivered` as soon as ONE member acknowledged and `failed`
-/// only if every member failed. (Per-member state is not tracked in v1.)
+/// Every recipient has a row in `message_delivery`. A member who is offline stays `pending`
+/// and is served by `resend_for_peer` when they connect, so nobody has to resend by hand.
+/// The message turns `delivered` as soon as ONE member acknowledged, `read` once all of them
+/// read it, and `failed` if nobody could be reached (it then still completes later).
 async fn deliver_group(core: &Arc<Core>, node: &NodeHandle, msg: &Message, group_id: &str) {
   let me = core.peer_id.to_string();
   let loaded = core.db.with(|c| Ok((groups::get(c, group_id)?, groups::members(c, group_id)?)));
@@ -112,33 +115,113 @@ async fn deliver_group(core: &Arc<Core>, node: &NodeHandle, msg: &Message, group
     return;
   }
 
+  // Record the recipients first, then send to the ones that have not acknowledged yet
+  // (all of them for a new message, only the missing ones when the user resends).
+  let ids: Vec<String> = targets.iter().map(|t| t.peer_id.clone()).collect();
+  let waiting = core.db.with(|c| {
+    messages::init_delivery(c, &msg.id, &ids)?;
+    messages::pending_peers(c, &msg.id)
+  });
+  let waiting = waiting.unwrap_or(ids);
+
   let mut sends = FuturesUnordered::new();
-  for member in targets {
+  for member in targets.into_iter().filter(|m| waiting.contains(&m.peer_id)) {
     let (core, node) = (core.clone(), node.clone());
     let payload = Payload::GroupMessage { id: msg.id.clone(), group_id: group_id.to_string(), body: msg.body.clone() };
     sends.push(async move {
-      send_sealed(&core, &node, &member.peer_id, &member.enc_public, &member.addrs, &payload).await
+      let result = send_sealed(&core, &node, &member.peer_id, &member.enc_public, &member.addrs, &payload).await;
+      (member.peer_id, result)
     });
   }
 
-  let mut delivered = false;
   let mut last_error: Option<String> = None;
-  while let Some(result) = sends.next().await {
+  while let Some((peer_id, result)) = sends.next().await {
     match result {
-      Ok(()) if !delivered => {
-        delivered = true;
-        update_status(core, &msg.id, &msg.conversation, MessageStatus::Delivered, None);
+      Ok(()) => {
+        let _ = core.db.with(|c| messages::set_delivery(c, &msg.id, &peer_id, false));
+        chat::refresh_group_message(core, &msg.id, &msg.conversation, None);
       }
-      Ok(()) => {}
       Err(err) => {
-        debug!("group delivery to one member failed: {err}");
+        debug!("group delivery to {peer_id} failed: {err}");
         last_error = Some(err.to_string());
       }
     }
   }
-  if !delivered {
+  let reached = core
+    .db
+    .with(|c| messages::delivery_counts(c, &msg.id, group_id))
+    .ok()
+    .flatten()
+    .map_or(0, |counts| counts.delivered);
+  if reached == 0 {
     update_status(core, &msg.id, &msg.conversation, MessageStatus::Failed, last_error);
   }
+}
+
+/// Messages older than this are not re-sent automatically any more.
+const RESEND_WINDOW_MS: i64 = 14 * 24 * 60 * 60 * 1000;
+/// A 1-1 message that has been `sending` this long was probably interrupted (e.g. app closed).
+const STUCK_AFTER_MS: i64 = 2 * 60 * 1000;
+
+/// @brief Sender-side outbox: delivers what could not be delivered while `peer_id` was offline.
+///
+/// There is no server that stores messages for offline people, so the sender keeps them and
+/// retries whenever the recipient connects. Receivers de-duplicate by message id, so a message
+/// that was in fact delivered (but whose acknowledgement got lost) is harmless.
+pub async fn resend_for_peer(core: &Arc<Core>, node: &NodeHandle, peer_id: &str) {
+  let since = chat::now_ms() - RESEND_WINDOW_MS;
+
+  // Group messages this peer has not acknowledged.
+  let group_ids = core.db.with(|c| messages::pending_delivery_ids(c, peer_id, since)).unwrap_or_default();
+  for id in group_ids {
+    if let Err(err) = resend_group_copy(core, node, &id, peer_id).await {
+      debug!("could not resend group message {id} to {peer_id}: {err}");
+    }
+  }
+
+  // 1-1 messages that failed. Only for accepted contacts, like a normal send.
+  let accepted = matches!(core.db.with(|c| contacts::get(c, peer_id)), Ok(Some(c)) if c.state == ContactState::Accepted);
+  if !accepted {
+    return;
+  }
+  let stuck_before = chat::now_ms() - STUCK_AFTER_MS;
+  let direct = core.db.with(|c| messages::retryable_direct(c, peer_id, since, stuck_before)).unwrap_or_default();
+  for id in direct {
+    let conversation = format!("dm:{peer_id}");
+    let restarted = core.db.with(|c| messages::force_status(c, &id, MessageStatus::Sending));
+    if restarted.is_ok() {
+      core.events.emit(
+        events::MESSAGE_STATUS,
+        StatusEvent { id: id.clone(), conversation, status: MessageStatus::Sending.as_str().to_string(), error: None, delivery: None },
+      );
+    }
+    if let Err(err) = deliver(core, node, &id).await {
+      debug!("could not resend {id} to {peer_id}: {err}");
+    }
+  }
+}
+
+/// Sends one group message to one member who has not acknowledged it yet.
+async fn resend_group_copy(core: &Arc<Core>, node: &NodeHandle, id: &str, peer_id: &str) -> AppResult<()> {
+  let msg = core
+    .db
+    .with(|c| messages::get(c, &core.cipher, id))?
+    .ok_or_else(|| AppError::NotFound("Message".into()))?;
+  let group_id = msg.conversation.strip_prefix("grp:").ok_or_else(|| AppError::Invalid("Not a group message".into()))?.to_string();
+
+  let (group, member) = core.db.with(|c| Ok((groups::get(c, &group_id)?, groups::member(c, &group_id, peer_id)?)))?;
+  let Some(member) = member.filter(|_| group.map_or(false, |g| g.active)) else {
+    // They left or were removed (or we did): stop trying for this recipient.
+    core.db.with(|c| messages::drop_delivery(c, id, peer_id))?;
+    chat::refresh_group_message(core, id, &msg.conversation, None);
+    return Ok(());
+  };
+
+  let payload = Payload::GroupMessage { id: msg.id.clone(), group_id, body: msg.body.clone() };
+  send_sealed(core, node, peer_id, &member.enc_public, &member.addrs, &payload).await?;
+  core.db.with(|c| messages::set_delivery(c, id, peer_id, false))?;
+  chat::refresh_group_message(core, id, &msg.conversation, None);
+  Ok(())
 }
 
 // ---------------------------------------------------------------- contact handshake & receipts
@@ -163,20 +246,21 @@ pub async fn send_contact_handshake(core: &Core, node: &NodeHandle, contact: &Co
   }
 }
 
-/// @brief Delivers read receipts that are still owed to `contact`.
-pub async fn flush_receipts(core: &Core, node: &NodeHandle, contact: &Contact) {
-  let ids = match core.db.with(|c| messages::pending_receipts(c, &contact.peer_id)) {
+/// @brief Delivers read receipts that are still owed to `peer_id` - for 1-1 chats and for
+///        group messages they sent. `peer_id` may be a contact or only a fellow group member.
+pub async fn flush_receipts(core: &Core, node: &NodeHandle, peer_id: &str, enc_public: &[u8], addrs: &[String]) {
+  let ids = match core.db.with(|c| messages::pending_receipts(c, peer_id)) {
     Ok(ids) if !ids.is_empty() => ids,
     _ => return,
   };
   let payload = Payload::ReadReceipt { ids: ids.clone() };
-  match send_sealed(core, node, &contact.peer_id, &contact.enc_public, &contact.addrs, &payload).await {
+  match send_sealed(core, node, peer_id, enc_public, addrs, &payload).await {
     Ok(()) => {
       if let Err(err) = core.db.with(|c| messages::clear_receipts(c, &ids)) {
         warn!("could not clear receipt flags: {err}");
       }
     }
-    Err(err) => debug!("read receipts for {} not delivered: {err}", contact.peer_id),
+    Err(err) => debug!("read receipts for {peer_id} not delivered: {err}"),
   }
 }
 

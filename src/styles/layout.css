@@ -99,6 +99,7 @@ button.row:hover, div.row:not(.static):hover { background: var(--st-surface-hove
 .msg.out .bubble { background: var(--st-bubble-out); color: var(--st-bubble-out-text); border-bottom-right-radius: 6px; }
 .bubble p { white-space: pre-wrap; overflow-wrap: anywhere; }
 .msg-author { display: block; margin-bottom: 2px; font-size: 12px; font-weight: 700; color: var(--st-accent); }
+.delivery-count { font-variant-numeric: tabular-nums; }
 .msg-meta { display: flex; justify-content: flex-end; align-items: center; gap: 4px; margin-top: 2px; font-size: 11px; opacity: 0.72; }
 .tick.sending { animation: pulse 1.2s infinite; }
 .tick.read { color: var(--st-accent); }

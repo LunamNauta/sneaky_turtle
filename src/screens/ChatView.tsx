@@ -113,6 +113,14 @@ export function ChatView() {
                     <p>{m.body}</p>
                     <span className="msg-meta">
                       <time>{formatTime(m.ts)}</time>
+                      {m.outgoing && m.delivery && m.status !== 'failed' && (
+                        <span
+                          className="delivery-count"
+                          title={`Delivered to ${m.delivery.delivered} of ${m.delivery.total} · read by ${m.delivery.read}`}
+                        >
+                          {m.delivery.read > 0 ? `${m.delivery.read}/${m.delivery.total} read` : `${m.delivery.delivered}/${m.delivery.total}`}
+                        </span>
+                      )}
                       {m.outgoing && <StatusTicks status={m.status} />}
                     </span>
                   </div>

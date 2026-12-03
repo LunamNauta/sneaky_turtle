@@ -5,6 +5,8 @@
 //! Tauri events. The matching names are mirrored in `src/api/events.ts`.
 
 use serde::Serialize;
+
+use crate::storage::messages::DeliveryCounts;
 use tauri::{ AppHandle, Emitter };
 
 /// A message entered history (payload: `MessageDto`).
@@ -27,6 +29,8 @@ pub struct StatusEvent {
   pub status: String,
   /// Human readable reason when `status == "failed"`.
   pub error: Option<String>,
+  /// Per-member progress of a group message (None for 1-1 messages).
+  pub delivery: Option<DeliveryCounts>,
 }
 
 /// @brief Payload of `PRESENCE`.

@@ -8,7 +8,7 @@
 use rusqlite::Connection;
 
 /// Schema version this build expects.
-pub const LATEST_VERSION: i64 = 2;
+pub const LATEST_VERSION: i64 = 3;
 
 const V1: &str = r#"
 BEGIN;
@@ -111,6 +111,20 @@ CREATE TABLE group_peers (
 COMMIT;
 "#;
 
+/// V3: per-recipient delivery state of outgoing group messages. A row exists for every member
+/// a message was addressed to; `pending` rows are re-sent when that member reconnects.
+const V3: &str = r#"
+BEGIN;
+CREATE TABLE message_delivery (
+  message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+  peer_id    TEXT NOT NULL,
+  state      TEXT NOT NULL DEFAULT 'pending',  -- pending | delivered | read
+  PRIMARY KEY (message_id, peer_id)
+);
+CREATE INDEX idx_delivery_peer ON message_delivery (peer_id, state);
+COMMIT;
+"#;
+
 /// @brief Brings the database up to `LATEST_VERSION`.
 pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
   let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
@@ -120,7 +134,10 @@ pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
   if version < 2 {
     conn.execute_batch(V2)?;
   }
-  // if version < 3 { conn.execute_batch(V3)?; }
+  if version < 3 {
+    conn.execute_batch(V3)?;
+  }
+  // if version < 4 { conn.execute_batch(V4)?; }
   conn.pragma_update(None, "user_version", LATEST_VERSION)?;
   Ok(())
 }

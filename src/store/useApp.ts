@@ -217,7 +217,9 @@ export const useApp = create<AppStore>()((set, get) => ({
         found = true;
         // Never move backwards (e.g. read -> delivered) unless it is a retry (-> sending).
         const forward = STATUS_RANK[event.status] > STATUS_RANK[m.status] || event.status === 'sending';
-        return forward || event.status === 'failed' ? { ...m, status: event.status } : m;
+        // The member counts can change while the overall status stays the same.
+        const delivery = event.delivery ?? m.delivery;
+        return forward || event.status === 'failed' ? { ...m, status: event.status, delivery } : { ...m, delivery };
       });
       return { messages: { ...s.messages, [event.conversation]: next } };
     });

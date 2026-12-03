@@ -161,33 +161,41 @@ pub async fn resend_message(state: State<'_, AppState>, message_id: String) -> A
     conversation: message.conversation.clone(),
     status: MessageStatus::Sending.as_str().to_string(),
     error: None,
+    delivery: None,
   });
   outbound::spawn_delivery(core.clone(), session.node(), message_id);
   Ok(())
 }
 
-/// @brief The user opened the conversation: clear "unread" and send read receipts (1-1 only).
+/// @brief The user opened the conversation: clear "unread" and send read receipts to whoever
+///        wrote the messages (the peer in a 1-1 chat, each sender in a group).
 #[tauri::command]
 pub async fn mark_read(state: State<'_, AppState>, conversation: String) -> AppResult<()> {
   let session = state.session().await?;
   let core = &session.core;
-  let peer_id = conversation.strip_prefix("dm:").map(str::to_string);
 
-  let changed = core
-    .db
-    .with(|c| messages::mark_read(c, &conversation, peer_id.is_some()))?;
+  let (changed, senders) = core.db.with(|c| {
+    let changed = messages::mark_read(c, &conversation, true)?;
+    Ok((changed, messages::receipt_senders(c, &conversation)?))
+  })?;
+  if changed.is_empty() {
+    return Ok(());
+  }
 
-  // Only try to deliver the receipt if the peer is reachable right now; otherwise
-  // `sync_peer` delivers it on the next connection.
-  if let (Some(peer_id), false) = (peer_id, changed.is_empty()) {
-    let node = session.node();
-    if dto::is_online(&node, &peer_id) {
-      if let Some(contact) = core.db.with(|c| contacts::get(c, &peer_id))? {
-        let core = core.clone();
-        tauri::async_runtime::spawn(async move {
-          outbound::flush_receipts(&core, &node, &contact).await;
-        });
+  // Deliver now to everybody who is reachable; `sync_peer` delivers the rest on reconnect.
+  let node = session.node();
+  for peer_id in senders.into_iter().filter(|p| dto::is_online(&node, p)) {
+    let target = core.db.with(|c| {
+      if let Some(contact) = contacts::get(c, &peer_id)?.filter(|c| c.state == ContactState::Accepted) {
+        return Ok(Some((contact.enc_public, contact.addrs)));
       }
+      Ok(groups::find_member(c, &peer_id)?.map(|m| (m.enc_public, m.addrs)))
+    })?;
+    if let Some((enc_public, addrs)) = target {
+      let (core, node) = (core.clone(), node.clone());
+      tauri::async_runtime::spawn(async move {
+        outbound::flush_receipts(&core, &node, &peer_id, &enc_public, &addrs).await;
+      });
     }
   }
   Ok(())

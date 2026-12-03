@@ -33,7 +33,7 @@ use crate::{
   state::Core,
   storage::{
     contacts::{ self, ContactState },
-    groups::GroupMemberRow,
+    groups::{ self, GroupMemberRow },
     messages::{ self, MessageStatus },
   },
 };
@@ -121,7 +121,32 @@ pub fn update_status(core: &Core, id: &str, conversation: &str, status: MessageS
         conversation: conversation.to_string(),
         status: status.as_str().to_string(),
         error,
+        delivery: None,
       },
+    );
+  }
+}
+
+/// @brief Recomputes a group message's overall status from its per-member state and tells the UI.
+///
+/// Overall status: `read` once every current member read it, `delivered` once at least one
+/// acknowledged it. Never moves backwards. The UI event always carries the fresh counts, so
+/// "3 of 5 delivered" updates even when the overall status stays `delivered`.
+pub fn refresh_group_message(core: &Core, id: &str, conversation: &str, error: Option<String>) {
+  let Some(group_id) = conversation.strip_prefix("grp:") else { return };
+  let snapshot = core.db.with(|c| {
+    let Some(counts) = messages::delivery_counts(c, id, group_id)? else { return Ok(None) };
+    if counts.read == counts.total {
+      messages::advance_status(c, id, MessageStatus::Read)?;
+    } else if counts.delivered > 0 {
+      messages::advance_status(c, id, MessageStatus::Delivered)?;
+    }
+    Ok(messages::status(c, id)?.map(|status| (status, counts)))
+  });
+  if let Ok(Some((status, counts))) = snapshot {
+    core.events.emit(
+      events::MESSAGE_STATUS,
+      StatusEvent { id: id.to_string(), conversation: conversation.to_string(), status: status.as_str().to_string(), error, delivery: Some(counts) },
     );
   }
 }
@@ -157,7 +182,8 @@ pub fn member_row(info: &MemberInfo) -> GroupMemberRow {
 ///
 /// - pending contact request  -> send it again
 /// - accepted but not told    -> send the acceptance
-/// - read receipts            -> deliver them
+/// - read receipts            -> deliver them (1-1 and group)
+/// - undelivered messages     -> resend them (the sender-side outbox)
 /// - group changes            -> send the group op log to whoever is behind
 ///
 /// Every step is idempotent on the receiving side.
@@ -178,10 +204,14 @@ pub async fn sync_peer(core: Arc<Core>, node: NodeHandle, peer: PeerId) {
             log::debug!("contact acceptance to {peer_id} not delivered: {err}");
           }
         }
-        outbound::flush_receipts(&core, &node, &contact).await;
+        outbound::flush_receipts(&core, &node, &contact.peer_id, &contact.enc_public, &contact.addrs).await;
       }
       ContactState::PendingIn => {}
     }
+  } else if let Some(member) = core.db.with(|c| groups::find_member(c, &peer_id)).ok().flatten() {
+    // Not a contact, but someone from one of our groups: they may be owed read receipts.
+    outbound::flush_receipts(&core, &node, &member.peer_id, &member.enc_public, &member.addrs).await;
   }
+  outbound::resend_for_peer(&core, &node, &peer_id).await;
   outbound::sync_groups_for_peer(&core, &node, &peer_id).await;
 }

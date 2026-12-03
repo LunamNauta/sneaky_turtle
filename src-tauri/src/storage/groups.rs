@@ -166,6 +166,13 @@ pub fn find_member_identity(conn: &Connection, peer_id: &str) -> AppResult<Optio
     .optional()?)
 }
 
+/// @brief Any group record of a peer (used to reach people we only know through a group).
+pub fn find_member(conn: &Connection, peer_id: &str) -> AppResult<Option<GroupMemberRow>> {
+  Ok(conn
+    .query_row(&format!("SELECT {MEMBER_COLS} FROM group_members WHERE peer_id = ?1 LIMIT 1"), [peer_id], read_member)
+    .optional()?)
+}
+
 pub fn find_member_name(conn: &Connection, peer_id: &str) -> AppResult<Option<String>> {
   Ok(conn
     .query_row(

@@ -232,16 +232,24 @@ fn on_group_message(core: &Core, sender: &str, id: String, group_id: String, bod
 }
 
 /// The peer read some of OUR messages -> mark them `read` (Usecase-001 step 9).
+///
+/// In a 1-1 chat the message itself becomes `read`. For a group message only that member's
+/// delivery row does; the message as a whole is `read` once every current member read it.
 fn on_read_receipt(core: &Core, sender: &str, ids: Vec<String>) -> AppResult<()> {
-  let conversation = dm_conv(sender);
+  let direct = dm_conv(sender);
   for id in ids.into_iter().take(500) {
-    // Only accept receipts for our own outgoing messages in this very conversation.
-    let ours = core
-      .db
-      .with(|c| Ok(messages::get(c, &core.cipher, &id)?.map(|m| m.outgoing && m.conversation == conversation)))?
-      .unwrap_or(false);
-    if ours {
-      chat::update_status(core, &id, &conversation, MessageStatus::Read, None);
+    let Some(msg) = core.db.with(|c| messages::get(c, &core.cipher, &id))? else { continue };
+    if !msg.outgoing {
+      continue; // receipts only concern what we sent
+    }
+    if msg.conversation == direct {
+      chat::update_status(core, &id, &direct, MessageStatus::Read, None);
+    } else if msg.conversation.starts_with("grp:") {
+      // Only people the message was addressed to may confirm it.
+      let known = core.db.with(|c| messages::set_delivery(c, &id, sender, true))?;
+      if known {
+        chat::refresh_group_message(core, &id, &msg.conversation, None);
+      }
     }
   }
   Ok(())
@@ -344,5 +352,160 @@ mod tests {
     for _ in 0..10 {
       assert!(matches!(handle(&me, &node, friend.peer_id, request(&friend)), WireResponse::Ack));
     }
+  }
+
+  // ----------------------------------------------------- group delivery and read receipts
+
+  use crate::{
+    network::protocol::OpKind,
+    storage::messages::{ Message, MessageStatus },
+    testutil::group_trio,
+  };
+
+  /// An outgoing group message of `core`, addressed to the given members.
+  fn group_message(core: &Core, gid: &str, to: &[&Core]) -> String {
+    let id = uuid::Uuid::new_v4().to_string();
+    let msg = Message {
+      id: id.clone(),
+      conversation: format!("grp:{gid}"),
+      sender: core.peer_id.to_string(),
+      body: "hello team".into(),
+      ts: now_ms(),
+      outgoing: true,
+      status: MessageStatus::Sending,
+    };
+    core.db.with(|c| messages::insert(c, &core.cipher, &msg)).unwrap();
+    let peers: Vec<String> = to.iter().map(|p| p.peer_id.to_string()).collect();
+    core.db.with(|c| messages::init_delivery(c, &id, &peers)).unwrap();
+    id
+  }
+
+  fn status_of(core: &Core, id: &str) -> MessageStatus {
+    core.db.with(|c| messages::status(c, id)).unwrap().unwrap()
+  }
+
+  fn counts(core: &Core, id: &str, gid: &str) -> messages::DeliveryCounts {
+    core.db.with(|c| messages::delivery_counts(c, id, gid)).unwrap().unwrap()
+  }
+
+  #[test]
+  fn group_message_becomes_read_only_when_every_member_read_it() {
+    let (alice, bob, carol, gid) = group_trio();
+    let id = group_message(&alice, &gid, &[&bob, &carol]);
+    let conv = format!("grp:{gid}");
+
+    // Bob's phone acknowledges, Carol is offline: delivered, 1 of 2.
+    alice.db.with(|c| messages::set_delivery(c, &id, &bob.peer_id.to_string(), false)).unwrap();
+    chat::refresh_group_message(&alice, &id, &conv, None);
+    assert_eq!(status_of(&alice, &id), MessageStatus::Delivered);
+    assert_eq!((counts(&alice, &id, &gid).delivered, counts(&alice, &id, &gid).read), (1, 0));
+
+    // Bob reads it: still only delivered overall.
+    on_read_receipt(&alice, &bob.peer_id.to_string(), vec![id.clone()]).unwrap();
+    assert_eq!(status_of(&alice, &id), MessageStatus::Delivered);
+    assert_eq!(counts(&alice, &id, &gid).read, 1);
+
+    // Carol reads it (a receipt also proves delivery): now everybody has.
+    on_read_receipt(&alice, &carol.peer_id.to_string(), vec![id.clone()]).unwrap();
+    assert_eq!(status_of(&alice, &id), MessageStatus::Read);
+    assert_eq!(counts(&alice, &id, &gid), messages::DeliveryCounts { total: 2, delivered: 2, read: 2 });
+  }
+
+  #[test]
+  fn receipts_from_outsiders_and_for_foreign_messages_are_ignored() {
+    let (alice, bob, _carol, gid) = group_trio();
+    let dave = test_core("dave");
+    let id = group_message(&alice, &gid, &[&bob]);
+
+    on_read_receipt(&alice, &dave.peer_id.to_string(), vec![id.clone()]).unwrap();
+    assert_eq!(counts(&alice, &id, &gid).read, 0, "dave was never a recipient");
+
+    let incoming = Message {
+      id: "theirs".into(),
+      conversation: format!("grp:{gid}"),
+      sender: bob.peer_id.to_string(),
+      body: "x".into(),
+      ts: now_ms(),
+      outgoing: false,
+      status: MessageStatus::Received,
+    };
+    alice.db.with(|c| messages::insert(c, &alice.cipher, &incoming)).unwrap();
+    on_read_receipt(&alice, &bob.peer_id.to_string(), vec!["theirs".into()]).unwrap();
+    assert_eq!(status_of(&alice, "theirs"), MessageStatus::Received);
+  }
+
+  #[test]
+  fn removed_members_no_longer_hold_back_the_read_state() {
+    let (alice, bob, carol, gid) = group_trio();
+    let id = group_message(&alice, &gid, &[&bob, &carol]);
+    on_read_receipt(&alice, &bob.peer_id.to_string(), vec![id.clone()]).unwrap();
+    assert_ne!(status_of(&alice, &id), MessageStatus::Read, "Carol has not read it");
+
+    let me = alice.peer_id.to_string();
+    alice
+      .db
+      .with_tx(|tx| group_sync::commit_local(tx, &alice.keypair, &me, &gid, OpKind::RemoveMember { peer_id: carol.peer_id.to_string() }))
+      .unwrap();
+    chat::refresh_group_message(&alice, &id, &format!("grp:{gid}"), None);
+    assert_eq!(status_of(&alice, &id), MessageStatus::Read);
+  }
+
+  #[test]
+  fn offline_member_stays_in_the_outbox_until_acknowledged() {
+    let (alice, bob, carol, gid) = group_trio();
+    let id = group_message(&alice, &gid, &[&bob, &carol]);
+    let (bob_id, carol_id) = (bob.peer_id.to_string(), carol.peer_id.to_string());
+    alice.db.with(|c| messages::set_delivery(c, &id, &bob_id, false)).unwrap();
+
+    let owed = |peer: &str| alice.db.with(|c| messages::pending_delivery_ids(c, peer, 0)).unwrap();
+    assert!(owed(&bob_id).is_empty());
+    assert_eq!(owed(&carol_id), vec![id.clone()]);
+
+    alice.db.with(|c| messages::set_delivery(c, &id, &carol_id, false)).unwrap();
+    assert!(owed(&carol_id).is_empty());
+  }
+
+  #[test]
+  fn reading_a_group_queues_receipts_per_sender() {
+    let (alice, bob, carol, gid) = group_trio();
+    let conv = format!("grp:{gid}");
+    for (i, sender) in [&bob, &bob, &carol].iter().enumerate() {
+      let m = Message {
+        id: format!("in-{i}"),
+        conversation: conv.clone(),
+        sender: sender.peer_id.to_string(),
+        body: "hi".into(),
+        ts: now_ms(),
+        outgoing: false,
+        status: MessageStatus::Received,
+      };
+      alice.db.with(|c| messages::insert(c, &alice.cipher, &m)).unwrap();
+    }
+    alice.db.with(|c| messages::mark_read(c, &conv, true)).unwrap();
+
+    let mut senders = alice.db.with(|c| messages::receipt_senders(c, &conv)).unwrap();
+    senders.sort();
+    let mut expected = vec![bob.peer_id.to_string(), carol.peer_id.to_string()];
+    expected.sort();
+    assert_eq!(senders, expected);
+    assert_eq!(alice.db.with(|c| messages::pending_receipts(c, &bob.peer_id.to_string())).unwrap().len(), 2);
+  }
+
+  #[test]
+  fn failed_and_stuck_direct_messages_are_retried_but_delivered_ones_are_not() {
+    let (alice, bob) = (test_core("alice"), test_core("bob"));
+    let conv = format!("dm:{}", bob.peer_id);
+    let put = |id: &str, status: MessageStatus, ts: i64| {
+      let m = Message { id: id.into(), conversation: conv.clone(), sender: alice.peer_id.to_string(), body: "x".into(), ts, outgoing: true, status };
+      alice.db.with(|c| messages::insert(c, &alice.cipher, &m)).unwrap();
+    };
+    put("failed", MessageStatus::Failed, 1_000);
+    put("stuck", MessageStatus::Sending, 1_000);
+    put("fresh-sending", MessageStatus::Sending, 9_000);
+    put("done", MessageStatus::Delivered, 1_000);
+    put("ancient", MessageStatus::Failed, 10);
+
+    let found = alice.db.with(|c| messages::retryable_direct(c, &bob.peer_id.to_string(), 100, 5_000)).unwrap();
+    assert_eq!(found, vec!["failed".to_string(), "stuck".to_string()]);
   }
 }

@@ -19,7 +19,7 @@ use crate::{
   storage::{
     contacts::{ self, Contact, ContactState },
     groups,
-    messages::Message,
+    messages::{ self, DeliveryCounts, Message },
   },
 };
 
@@ -146,6 +146,8 @@ pub struct MessageDto {
   pub ts: i64,
   pub outgoing: bool,
   pub status: String,
+  /// Per-member progress of our own group messages (None otherwise).
+  pub delivery: Option<DeliveryCounts>,
 }
 
 /// @brief Display name for a peer: contact name, else group member name, else short id.
@@ -159,7 +161,7 @@ pub fn resolve_name(conn: &Connection, peer_id: &str) -> AppResult<String> {
   Ok(short_id(peer_id))
 }
 
-fn build(m: &Message, sender_name: String) -> MessageDto {
+fn build(m: &Message, sender_name: String, delivery: Option<DeliveryCounts>) -> MessageDto {
   MessageDto {
     id: m.id.clone(),
     conversation: m.conversation.clone(),
@@ -169,6 +171,7 @@ fn build(m: &Message, sender_name: String) -> MessageDto {
     ts: m.ts,
     outgoing: m.outgoing,
     status: m.status.as_str().to_string(),
+    delivery,
   }
 }
 
@@ -187,7 +190,11 @@ pub fn message_dtos(conn: &Connection, my_name: &str, list: &[Message]) -> Vec<M
           .or_insert_with(|| resolve_name(conn, &m.sender).unwrap_or_else(|_| short_id(&m.sender)))
           .clone()
       };
-      build(m, name)
+      let delivery = match (m.outgoing, m.conversation.strip_prefix("grp:")) {
+        (true, Some(group_id)) => messages::delivery_counts(conn, &m.id, group_id).ok().flatten(),
+        _ => None,
+      };
+      build(m, name, delivery)
     })
     .collect()
 }
@@ -197,7 +204,7 @@ pub fn message_dto(core: &Core, m: &Message) -> MessageDto {
   core
     .db
     .with(|c| Ok(message_dtos(c, &core.username, std::slice::from_ref(m)).remove(0)))
-    .unwrap_or_else(|_| build(m, short_id(&m.sender)))
+    .unwrap_or_else(|_| build(m, short_id(&m.sender), None))
 }
 
 // ---------------------------------------------------------------- conversations & groups

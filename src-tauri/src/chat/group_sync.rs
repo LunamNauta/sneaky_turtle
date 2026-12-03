@@ -211,49 +211,17 @@ pub fn should_push(conn: &Connection, me: &str, group: &Group) -> AppResult<bool
 mod tests {
   use super::*;
   use crate::{
-    crypto::identity,
     state::Core,
-    storage::contacts::{ Contact, ContactState },
-    testutil::test_core,
+    testutil::{ group_trio, member_info as info, sync_group, test_core },
   };
   use std::sync::Arc;
-
-  fn info(core: &Core) -> MemberInfo {
-    MemberInfo {
-      peer_id: core.peer_id.to_string(),
-      name: core.username.clone(),
-      identity_public: identity::encode_public(&core.keypair.public()),
-      enc_public: core.enc_public.as_bytes().to_vec(),
-      addrs: vec![],
-      is_admin: false,
-    }
-  }
-
-  fn befriend(a: &Core, b: &Core) {
-    for (me, other) in [(a, b), (b, a)] {
-      let m = info(other);
-      let contact = Contact {
-        peer_id: m.peer_id,
-        display_name: m.name,
-        identity_public: m.identity_public,
-        enc_public: m.enc_public,
-        addrs: vec![],
-        state: ContactState::Accepted,
-        accept_notified: true,
-        created_at: 0,
-      };
-      me.db.with(|c| contacts::insert(c, &contact)).unwrap();
-    }
-  }
 
   fn id(core: &Core) -> String {
     core.peer_id.to_string()
   }
 
-  /// Delivers everything `from` knows about the group to `to`, like a push over the network.
   fn sync(from: &Core, to: &Core, gid: &str) -> AppResult<bool> {
-    let ops = from.db.with(|c| groups::ops(c, gid))?;
-    to.db.with_tx(|tx| merge_remote(tx, &id(to), &id(from), gid, &ops))
+    sync_group(from, to, gid)
   }
 
   fn commit(core: &Core, gid: &str, kind: OpKind) -> AppResult<()> {
@@ -270,19 +238,8 @@ mod tests {
     core.db.with(|c| groups::get(c, gid)).unwrap().unwrap()
   }
 
-  /// Alice (admin) creates a group with Bob and Carol, and both have received it.
   fn trio() -> (Arc<Core>, Arc<Core>, Arc<Core>, String) {
-    let (alice, bob, carol) = (test_core("alice"), test_core("bob"), test_core("carol"));
-    befriend(&alice, &bob);
-    befriend(&alice, &carol);
-    let gid = "g-1".to_string();
-    alice
-      .db
-      .with_tx(|tx| create_local(tx, &alice.keypair, &id(&alice), &gid, "Team", vec![info(&alice), info(&bob), info(&carol)]))
-      .unwrap();
-    assert!(sync(&alice, &bob, &gid).unwrap());
-    assert!(sync(&alice, &carol, &gid).unwrap());
-    (alice, bob, carol, gid)
+    group_trio()
   }
 
   #[test]

@@ -52,6 +52,14 @@ export interface AddContactResult {
   message: string | null;
 }
 
+/** How far a group message got, over the members who are in the group right now. */
+export interface DeliveryInfo {
+  total: number;
+  /** Includes the members who also read it. */
+  delivered: number;
+  read: number;
+}
+
 export interface Message {
   id: string;
   /** `dm:<peerId>` or `grp:<groupId>` */
@@ -63,6 +71,8 @@ export interface Message {
   ts: number;
   outgoing: boolean;
   status: MessageStatus;
+  /** Own group messages only. */
+  delivery?: DeliveryInfo | null;
 }
 
 export interface Conversation {
@@ -119,6 +129,7 @@ export interface StatusEvent {
   conversation: string;
   status: MessageStatus;
   error: string | null;
+  delivery?: DeliveryInfo | null;
 }
 
 /** Payload of the `presence` event. */

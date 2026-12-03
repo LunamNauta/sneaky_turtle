@@ -130,7 +130,7 @@ exception). To add a token: add it to `Palette` and both palettes, then use `var
 
 ## Status and known limitations (v1)
 
-- **Verification.** `cargo check`, `cargo test` (36 tests) and `npm run build` pass with Rust 1.91 and
+- **Verification.** `cargo check`, `cargo test` (42 tests) and `npm run build` pass with Rust 1.91 and
   the committed `Cargo.lock`. The two-node network path, the Tauri UI and Android have not been
   exercised on real devices from this repository's CI-less setup, so do a manual two-device pass.
 - **Groups are a signed op log** (`chat/group_log.rs`, `chat/group_sync.rs`). Concurrent edits by
@@ -145,8 +145,14 @@ exception). To add a token: add it to `Palette` and both palettes, then use `var
   change. **Key rotation is not implemented.**
 - **Contact requests from strangers are rate-limited** (`chat/ratelimit.rs`): 6 per 10 minutes per
   peer, 30 per hour overall, at most 100 unanswered requests stored. The counters are in memory.
-- No offline queue (by design for v1) and no push: Android only receives while the app is open
-  (a foreground service is the next step).
-- Group read receipts and per-member delivery are not tracked.
+- **Sender-side outbox.** Messages that could not be delivered stay in the database and are
+  re-sent automatically whenever the recipient connects (`outbound::resend_for_peer`): failed
+  or interrupted 1-1 messages and group messages for members who were offline, for up to 14
+  days. Receivers de-duplicate by message id. There is still no server that stores messages
+  for offline people, so BOTH sides must be online at some moment, and there is no push:
+  Android only receives while the app is open (a foreground service is the next step).
+- **Group delivery and read receipts are tracked per member** (`message_delivery`). A message
+  is `delivered` once one member acknowledged and `read` once every current member read it;
+  the UI shows "2/5" or "3/5 read". Members who left or were removed stop counting.
 - Metadata in SQLite (contacts, timestamps, group names) is not encrypted, only keys and message
   bodies. SQLCipher would close that.
