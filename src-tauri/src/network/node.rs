@@ -33,7 +33,7 @@ use tokio::{ sync::{ mpsc, oneshot }, time::Instant };
 use super::{
   addr,
   behaviour::{ self, Behaviour, BehaviourEvent },
-  protocol::{ WireRequest, WireResponse },
+  protocol::{ WireRequest, WireResponse, PROTOCOL_NAME },
 };
 use crate::{
   chat,
@@ -62,6 +62,10 @@ pub enum NetError {
   Rejected(String),
   #[error("The network is not running")]
   Stopped,
+  /// The contact answered, but speaks a different messaging protocol version. Both sides need
+  /// the same app build; the text names both versions so the mismatch is visible.
+  #[error("Contact runs an incompatible app version ({0})")]
+  Incompatible(String),
   #[error("Network error: {0}")]
   Other(String),
 }
@@ -217,6 +221,9 @@ struct Node {
   inflight: HashMap<OutboundRequestId, oneshot::Sender<Result<WireResponse, NetError>>>,
   /// Addresses learned from contact codes, mDNS and identify (kept in memory).
   addr_book: HashMap<PeerId, HashSet<Multiaddr>>,
+  /// Messaging protocol each connected peer announced via identify (`protocol_version`).
+  /// Only used to explain "remote supports none of the requested protocols" errors.
+  peer_versions: HashMap<PeerId, String>,
 }
 
 /// @brief Starts the networking task.
@@ -238,6 +245,7 @@ pub fn spawn(core: Arc<Core>, settings: &AppSettings) -> Result<NodeHandle, Stri
     dials: HashMap::new(),
     inflight: HashMap::new(),
     addr_book: HashMap::new(),
+    peer_versions: HashMap::new(),
   };
   node.bootstrap(settings);
   tauri::async_runtime::spawn(node.run(rx));
@@ -551,6 +559,10 @@ impl Node {
 
   /// Stores the addresses a peer reports about itself so we can find it again later.
   fn on_identify(&mut self, peer: PeerId, info: identify::Info) {
+    if info.protocol_version != PROTOCOL_NAME {
+      warn!("peer {peer} announces protocol {} (we speak {PROTOCOL_NAME})", info.protocol_version);
+    }
+    self.peer_versions.insert(peer, info.protocol_version.clone());
     let addrs: Vec<Multiaddr> = info.listen_addrs.into_iter().filter(|a| addr::is_usable(a)).collect();
     if addrs.is_empty() {
       return;
@@ -579,11 +591,15 @@ impl Node {
           }
         }
       },
-      request_response::Event::OutboundFailure { request_id, error, .. } => {
+      request_response::Event::OutboundFailure { peer, request_id, error, .. } => {
         if let Some(reply) = self.inflight.remove(&request_id) {
           let net_error = match error {
             OutboundFailure::Timeout => NetError::TimedOut,
             OutboundFailure::DialFailure => NetError::Unreachable,
+            OutboundFailure::UnsupportedProtocols => {
+              let theirs = self.peer_versions.get(&peer).map(String::as_str).unwrap_or("unknown");
+              NetError::Incompatible(format!("theirs: {theirs}, yours: {PROTOCOL_NAME}"))
+            }
             other => NetError::Other(other.to_string()),
           };
           let _ = reply.send(Err(net_error));
