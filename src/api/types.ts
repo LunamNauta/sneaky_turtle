@@ -23,11 +23,15 @@ export interface AccountInfo {
   networkError?: string | null;
 }
 
+/** How we reach an online contact: same network, directly over the internet, or via a relay. */
+export type ConnectionPath = 'lan' | 'direct' | 'relay';
+
 export interface Contact {
   peerId: string;
   displayName: string;
   state: ContactState;
   online: boolean;
+  path?: ConnectionPath | null;
   addrs: string[];
   fingerprint: string;
 }
@@ -84,6 +88,7 @@ export interface Conversation {
   lastMessage: Message | null;
   unread: number;
   online: boolean;
+  path?: ConnectionPath | null;
   memberCount: number;
   /** false for groups we left or were removed from. */
   active: boolean;
@@ -113,6 +118,26 @@ export interface AppSettings {
   externalAddrs: string[];
   relayNodes: string[];
   actAsRelay: boolean;
+  /** Announce ourselves on the local network so contacts on the same Wi-Fi are found. */
+  lanDiscovery: boolean;
+  /** Leave messages for offline contacts at a relay (end-to-end encrypted) and collect ours. */
+  useMailbox: boolean;
+}
+
+export type RelayState = 'reserved' | 'connecting' | 'waiting' | 'standby';
+
+export interface RelayInfo {
+  peerId: string;
+  addr: string;
+  state: RelayState;
+  /** Last error while waiting, or why the relay is on standby. */
+  detail: string;
+}
+
+/** A relay a contact uses that we do not: `invite` goes straight to `addRelay`. */
+export interface SuggestedRelay {
+  from: string;
+  invite: string;
 }
 
 export interface NetworkStatus {
@@ -121,6 +146,18 @@ export interface NetworkStatus {
   externalAddrs: string[];
   advertisedAddrs: string[];
   connectedPeers: number;
+  reachability: 'public' | 'private' | 'unknown';
+  relays: RelayInfo[];
+  suggestedRelays: SuggestedRelay[];
+}
+
+/** Result of the "Test connection" button. */
+export interface ConnectionTest {
+  ok: boolean;
+  path: ConnectionPath | null;
+  rttMs: number | null;
+  /** One sentence: why it failed, or how it is connected. */
+  message: string;
 }
 
 /** Payload of the `message:status` event. */
@@ -136,4 +173,5 @@ export interface StatusEvent {
 export interface PresenceEvent {
   peerId: string;
   online: boolean;
+  path?: ConnectionPath | null;
 }

@@ -10,12 +10,15 @@ use libp2p::{ multiaddr::Protocol, Multiaddr };
 /// Loopback, unspecified and link-local addresses only make sense on this machine,
 /// so they are dropped. Private LAN addresses are kept: they are exactly what
 /// two phones on the same Wi-Fi need.
+///
+/// In test builds loopback is kept, because the network tests run several nodes on one
+/// machine and 127.0.0.1 is the only address they all share.
 pub fn is_usable(addr: &Multiaddr) -> bool {
   match addr.iter().next() {
-    Some(Protocol::Ip4(ip)) => !(ip.is_loopback() || ip.is_unspecified() || ip.is_link_local()),
+    Some(Protocol::Ip4(ip)) => !((ip.is_loopback() && !cfg!(test)) || ip.is_unspecified() || ip.is_link_local()),
     Some(Protocol::Ip6(ip)) => {
       // fe80::/10 is link-local; the std helper for it is still unstable.
-      !(ip.is_loopback() || ip.is_unspecified() || (ip.segments()[0] & 0xffc0) == 0xfe80)
+      !((ip.is_loopback() && !cfg!(test)) || ip.is_unspecified() || (ip.segments()[0] & 0xffc0) == 0xfe80)
     }
     Some(Protocol::Dns(_)) | Some(Protocol::Dns4(_)) | Some(Protocol::Dns6(_)) | Some(Protocol::Dnsaddr(_)) => true,
     // Relay circuit addresses can start with /p2p/<relay>/p2p-circuit.

@@ -9,16 +9,32 @@
 import { useCallback, useEffect, useState } from 'react';
 
 import { api, errorText } from '../api/commands';
-import type { NetworkStatus } from '../api/types';
+import type { NetworkStatus, RelayInfo } from '../api/types';
 import { Avatar } from '../components/Avatar';
 import { CopyField } from '../components/CopyField';
 import { Icon } from '../components/Icon';
+import { QrScanner } from '../components/QrScanner';
+import { describeRelay } from '../lib/format';
 import { useApp } from '../store/useApp';
 import { applyTheme, loadTheme } from '../theme/applyTheme';
 import type { ThemeName } from '../theme/palette';
 
 const lines = (text: string): string[] =>
   text.split('\n').map((l) => l.trim()).filter(Boolean);
+
+/** One sentence about whether others can reach this device directly. */
+function reachabilityText(status: NetworkStatus): string {
+  if (status.advertisedAddrs.length === 0) return 'No address yet - starting up…';
+  const addresses = `Your contact code lists ${status.advertisedAddrs.length} address(es).`;
+  switch (status.reachability) {
+    case 'public':
+      return `Reachable directly from the internet, no relay needed. ${addresses}`;
+    case 'private':
+      return `Behind a router that blocks incoming connections: contacts reach you through a relay. ${addresses}`;
+    default:
+      return `Checking whether contacts can reach you directly… ${addresses}`;
+  }
+}
 
 export function SettingsPanel() {
   const me = useApp((s) => s.me);
@@ -36,6 +52,10 @@ export function SettingsPanel() {
   const [external, setExternal] = useState('');
   const [relays, setRelays] = useState('');
   const [actAsRelay, setActAsRelay] = useState(false);
+  const [lanDiscovery, setLanDiscovery] = useState(true);
+  const [useMailbox, setUseMailbox] = useState(true);
+  const [invite, setInvite] = useState('');
+  const [scanning, setScanning] = useState(false);
   const [saving, setSaving] = useState(false);
 
   const loadStatus = useCallback(async () => {
@@ -54,6 +74,8 @@ export function SettingsPanel() {
         setExternal(s.externalAddrs.join('\n'));
         setRelays(s.relayNodes.join('\n'));
         setActAsRelay(s.actAsRelay);
+        setLanDiscovery(s.lanDiscovery);
+        setUseMailbox(s.useMailbox);
       } catch (error) {
         toast(errorText(error), 'error');
       }
@@ -79,6 +101,8 @@ export function SettingsPanel() {
         externalAddrs: lines(external),
         relayNodes: lines(relays),
         actAsRelay,
+        lanDiscovery,
+        useMailbox,
       });
       toast('Network settings applied', 'success');
       setTimeout(loadStatus, 900); // listeners come up asynchronously
@@ -86,6 +110,30 @@ export function SettingsPanel() {
       toast(errorText(error), 'error');
     } finally {
       setSaving(false);
+    }
+  };
+
+  /** Adds a relay from a pasted or scanned invite; the node starts using it at once. */
+  const addRelay = async (text: string) => {
+    try {
+      const settings = await api.addRelay(text);
+      setRelays(settings.relayNodes.join('\n'));
+      setInvite('');
+      setScanning(false);
+      toast('Relay added', 'success');
+      setTimeout(loadStatus, 1500);
+    } catch (error) {
+      toast(errorText(error), 'error');
+    }
+  };
+
+  const removeRelay = async (relay: RelayInfo) => {
+    try {
+      const settings = await api.removeRelay(relay.peerId);
+      setRelays(settings.relayNodes.join('\n'));
+      setTimeout(loadStatus, 500);
+    } catch (error) {
+      toast(errorText(error), 'error');
     }
   };
 
@@ -156,11 +204,7 @@ export function SettingsPanel() {
               <div>
                 <strong>{status.connectedPeers}</strong> connected
               </div>
-              <div className="muted small">
-                {status.advertisedAddrs.length === 0
-                  ? 'No address yet - starting up…'
-                  : `Your contact code lists ${status.advertisedAddrs.length} address(es)`}
-              </div>
+              <div className="muted small">{reachabilityText(status)}</div>
               <button className="btn btn-ghost btn-sm" onClick={loadStatus}>
                 <Icon name="retry" size={14} /> Refresh
               </button>
@@ -176,6 +220,47 @@ export function SettingsPanel() {
                   {status.listenAddrs.map((a) => <li key={a}>{a}</li>)}
                 </ul>
               </details>
+            </div>
+          )}
+
+          <h4>Relays</h4>
+          <p className="hint">
+            A relay lets people reach you when your router blocks incoming connections. Ask whoever runs one
+            for its invite, then paste or scan it. It is used straight away and re-connected automatically.
+          </p>
+          {status && status.relays.length === 0 && <p className="muted small">No relay yet.</p>}
+          {status?.relays.map((r) => (
+            <div className="relay-row" key={r.peerId}>
+              <span className={`pill pill-${r.state}`}>{describeRelay(r.state)}</span>
+              <span className="mono small relay-addr">{r.addr}</span>
+              {r.detail && <span className="muted small">{r.detail}</span>}
+              <button className="btn btn-ghost btn-sm" onClick={() => removeRelay(r)}>Remove</button>
+            </div>
+          ))}
+          {status?.suggestedRelays.map((r) => (
+            <div className="relay-row" key={r.invite}>
+              <span className="muted small">{r.from} uses a relay</span>
+              <button className="btn btn-sm" onClick={() => addRelay(r.invite)}>Use it too</button>
+            </div>
+          ))}
+          {scanning ? (
+            <QrScanner
+              onResult={addRelay}
+              onError={(message) => { toast(message, 'error'); setScanning(false); }}
+              onCancel={() => setScanning(false)}
+            />
+          ) : (
+            <div className="inline-form">
+              <input
+                className="input mono"
+                placeholder="STR1:… or /ip4/…/p2p/…"
+                value={invite}
+                onChange={(e) => setInvite(e.target.value)}
+              />
+              <button className="btn btn-primary" disabled={!invite.trim()} onClick={() => addRelay(invite)}>Add relay</button>
+              <button className="btn" onClick={() => setScanning(true)} aria-label="Scan a relay invite">
+                <Icon name="qr" size={18} />
+              </button>
             </div>
           )}
 
@@ -202,6 +287,18 @@ export function SettingsPanel() {
               onChange={(e) => setRelays(e.target.value)}
               placeholder="/ip4/198.51.100.4/tcp/41337/p2p/12D3Koo…"
             />
+          </label>
+          <label className="check">
+            <input type="checkbox" checked={lanDiscovery} onChange={(e) => setLanDiscovery(e.target.checked)} />
+            <span>Find contacts on this Wi-Fi automatically. Everyone on the same network can see that a SneakyTurtle device is here, so switch it off on shared or public Wi-Fi.</span>
+          </label>
+          <label className="check">
+            <input type="checkbox" checked={useMailbox} onChange={(e) => setUseMailbox(e.target.checked)} />
+            <span>
+              Leave messages at a relay when a contact is offline, and collect mine there. Messages stay end-to-end
+              encrypted: the relay only learns that something was left for you, when, and roughly how big it is.
+              Needs a relay that has its mailbox switched on.
+            </span>
           </label>
           <label className="check">
             <input type="checkbox" checked={actAsRelay} onChange={(e) => setActAsRelay(e.target.checked)} />

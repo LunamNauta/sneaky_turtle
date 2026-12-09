@@ -39,6 +39,8 @@ pub struct StatusEvent {
 pub struct PresenceEvent {
   pub peer_id: String,
   pub online: bool,
+  /// How we reach the contact right now: `lan` | `direct` | `relay`; `None` when offline.
+  pub path: Option<String>,
 }
 
 /// @brief Thin wrapper around the Tauri `AppHandle` used to emit events.

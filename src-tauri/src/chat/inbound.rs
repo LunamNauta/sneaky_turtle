@@ -19,6 +19,7 @@ use crate::{
   error::{ AppError, AppResult },
   events,
   network::{
+    addr,
     contact_code::{ self, ContactCode },
     node::NodeHandle,
     protocol::{ GroupOp, Payload, SealedEnvelope, WireRequest, WireResponse, MAX_MESSAGE_CHARS },
@@ -171,20 +172,64 @@ fn lookup_identity(core: &Core, peer_id: &str) -> AppResult<IdentityPublic> {
 }
 
 fn on_sealed(core: &Arc<Core>, node: &NodeHandle, peer: &PeerId, envelope: SealedEnvelope) -> AppResult<()> {
-  let sender = peer.to_string();
-  // No forwarding in v1: whoever signs must be the one talking to us.
-  if envelope.sender != sender {
+  let opened = chat::open(core, &envelope, |sender| lookup_identity(core, sender))?;
+  // Live connection: whoever signed must be the one talking to us (no forwarding).
+  if opened.sender != peer.to_string() {
     return Err(AppError::Invalid("Sender does not match the connection".into()));
   }
-  let sender_key = lookup_identity(core, &sender)?;
-  let payload = chat::open(core, &envelope, &sender_key)?;
+  apply(core, node, &opened.sender, opened.payload)
+}
 
-  match payload {
-    Payload::Direct { id, body } => on_direct(core, &sender, id, body),
-    Payload::GroupMessage { id, group_id, body } => on_group_message(core, &sender, id, group_id, body),
-    Payload::ReadReceipt { ids } => on_read_receipt(core, &sender, ids),
-    Payload::GroupSync { group_id, ops } => on_group_sync(core, node, &sender, &group_id, &ops),
+/// @brief Processes one envelope that came out of a relay mailbox (no live connection to its
+///        author, so the signature inside is the only proof of who sent it).
+///
+/// Mailbox items can be replayed by whoever runs the relay, so they must be stale-proof and
+/// harmless when seen twice: old ones are dropped, message ids de-duplicate, and `Addrs`
+/// (which could roll an address list back) is not accepted this way at all.
+pub fn on_mailbox_item(core: &Arc<Core>, node: &NodeHandle, envelope: &SealedEnvelope) -> AppResult<()> {
+  let opened = chat::open(core, envelope, |sender| lookup_identity(core, sender))?;
+  if now_ms() - opened.sent_at > chat::sealed::MAX_AGE_MS {
+    return Err(AppError::Invalid("Message is too old".into()));
   }
+  if matches!(opened.payload, Payload::Addrs { .. }) {
+    return Err(AppError::Invalid("Address updates are only accepted live".into()));
+  }
+  apply(core, node, &opened.sender, opened.payload)
+}
+
+/// Applies a verified payload from `sender`.
+fn apply(core: &Arc<Core>, node: &NodeHandle, sender: &str, payload: Payload) -> AppResult<()> {
+  match payload {
+    Payload::Direct { id, body } => on_direct(core, sender, id, body),
+    Payload::GroupMessage { id, group_id, body } => on_group_message(core, sender, id, group_id, body),
+    Payload::ReadReceipt { ids } => on_read_receipt(core, sender, ids),
+    Payload::GroupSync { group_id, ops } => on_group_sync(core, node, sender, &group_id, &ops),
+    Payload::Addrs { addrs } => on_addrs(core, sender, addrs),
+  }
+}
+
+/// Longest address text and most addresses we accept from a contact's announcement.
+const MAX_ANNOUNCED_ADDRS: usize = 8;
+const MAX_ADDR_CHARS: usize = 300;
+
+/// A contact tells us where they can be reached now. Only accepted contacts may; the list
+/// replaces what we had, after dropping everything that is not a usable address.
+fn on_addrs(core: &Core, sender: &str, addrs: Vec<String>) -> AppResult<()> {
+  let contact = core.db.with(|c| contacts::get(c, sender))?;
+  if !matches!(contact, Some(ref c) if c.state == ContactState::Accepted) {
+    return Err(AppError::Invalid("You are not an accepted contact of this person".into()));
+  }
+  let clean: Vec<String> = addrs
+    .into_iter()
+    .filter(|a| a.len() <= MAX_ADDR_CHARS)
+    .filter(|a| a.parse::<libp2p::Multiaddr>().map_or(false, |m| addr::is_usable(&m)))
+    .take(MAX_ANNOUNCED_ADDRS)
+    .collect();
+  if clean.is_empty() {
+    return Ok(()); // nothing usable: keep what we know rather than erase it
+  }
+  core.db.with(|c| contacts::set_addrs(c, sender, &clean))?;
+  Ok(())
 }
 
 /// Validates and stores an incoming chat message, then notifies the UI.
@@ -505,7 +550,10 @@ mod tests {
     put("done", MessageStatus::Delivered, 1_000);
     put("ancient", MessageStatus::Failed, 10);
 
+    put("left", MessageStatus::Sent, 2_000);
     let found = alice.db.with(|c| messages::retryable_direct(c, &bob.peer_id.to_string(), 100, 5_000)).unwrap();
     assert_eq!(found, vec!["failed".to_string(), "stuck".to_string()]);
+    let left = alice.db.with(|c| messages::left_with_relay(c, &bob.peer_id.to_string(), 100)).unwrap();
+    assert_eq!(left, vec!["left".to_string()], "only messages parked in a relay mailbox");
   }
 }

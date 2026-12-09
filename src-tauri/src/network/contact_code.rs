@@ -158,4 +158,106 @@ mod tests {
     assert!(decode("hello").is_err());
     assert!(decode("ST1:!!!").is_err());
   }
+
+  fn forge(f: impl FnOnce(&mut Wire)) -> String {
+    let keypair = identity::generate();
+    let (_, xpub) = generate_encryption_keys();
+    let code = encode("Alice", &keypair, &xpub, &["/ip4/10.0.0.1/tcp/1".to_string()]).unwrap();
+    let mut wire: Wire = serde_json::from_slice(&B64.decode(code.strip_prefix(PREFIX).unwrap()).unwrap()).unwrap();
+    f(&mut wire);
+    format!("{PREFIX}{}", B64.encode(serde_json::to_vec(&wire).unwrap()))
+  }
+
+  fn fresh_code(name: &str, addrs: &[String]) -> (Keypair, String) {
+    let keypair = identity::generate();
+    let (_, xpub) = generate_encryption_keys();
+    let code = encode(name, &keypair, &xpub, addrs).unwrap();
+    (keypair, code)
+  }
+
+  #[test]
+  fn changing_an_address_invalidates_the_signature() {
+    let forged = forge(|w| w.a = vec!["/ip4/6.6.6.6/tcp/666".into()]);
+    assert!(decode(&forged).is_err());
+  }
+
+  #[test]
+  fn swapping_in_another_encryption_key_is_detected() {
+    // The classic attack: keep the victim's identity and signature, substitute your own X25519 key.
+    let (_, attacker_key) = generate_encryption_keys();
+    let forged = forge(|w| w.xk = B64.encode(attacker_key.as_bytes()));
+    let err = decode(&forged).unwrap_err().to_string();
+    assert!(err.contains("signature"), "{err}");
+  }
+
+  #[test]
+  fn another_identity_cannot_reuse_a_signature() {
+    let other = identity::generate();
+    let forged = forge(|w| w.pk = B64.encode(identity::encode_public(&other.public())));
+    assert!(decode(&forged).is_err());
+  }
+
+  #[test]
+  fn wrong_prefix_and_version_are_refused() {
+    let (_, code) = fresh_code("Alice", &[]);
+    assert!(decode(&code.replacen("ST1:", "ST2:", 1)).is_err());
+    assert!(decode(code.strip_prefix(PREFIX).unwrap()).is_err(), "prefix is mandatory");
+
+    let future = forge(|w| w.v = VERSION + 1);
+    let err = decode(&future).unwrap_err().to_string();
+    assert!(err.contains("different version"), "{err}");
+  }
+
+  #[test]
+  fn name_rules_are_enforced() {
+    // Signing happens over the raw name, so these codes are validly signed: the limits must catch them.
+    let (_, empty) = fresh_code("   ", &[]);
+    assert!(decode(&empty).is_err());
+    let (_, long) = fresh_code(&"x".repeat(MAX_NAME_CHARS + 1), &[]);
+    assert!(decode(&long).is_err());
+    let (_, max) = fresh_code(&"x".repeat(MAX_NAME_CHARS), &[]);
+    assert!(decode(&max).is_ok());
+  }
+
+  #[test]
+  fn display_name_is_cleaned_but_still_verifies() {
+    let (_, code) = fresh_code("  Al\u{7}ice \n", &[]);
+    assert_eq!(decode(&code).unwrap().display_name, "Alice");
+  }
+
+  #[test]
+  fn unicode_names_are_kept() {
+    let (_, code) = fresh_code("Zoë 🐢", &[]);
+    assert_eq!(decode(&code).unwrap().display_name, "Zoë 🐢");
+  }
+
+  #[test]
+  fn too_many_addresses_are_refused() {
+    let many: Vec<String> = (0..=MAX_ADDRS).map(|i| format!("/ip4/10.0.0.1/tcp/{}", 1000 + i)).collect();
+    let (_, code) = fresh_code("Alice", &many);
+    assert!(decode(&code).is_err());
+    let ok: Vec<String> = many.into_iter().take(MAX_ADDRS).collect();
+    let (_, code) = fresh_code("Alice", &ok);
+    assert_eq!(decode(&code).unwrap().addrs.len(), MAX_ADDRS);
+  }
+
+  #[test]
+  fn encryption_key_must_be_32_bytes() {
+    let forged = forge(|w| w.xk = B64.encode([1u8; 31]));
+    assert!(decode(&forged).is_err());
+  }
+
+  #[test]
+  fn surrounding_whitespace_is_ignored_and_peer_id_matches_the_key() {
+    let (keypair, code) = fresh_code("Alice", &[]);
+    let decoded = decode(&format!("  {code}\n")).unwrap();
+    assert_eq!(decoded.peer_id, keypair.public().to_peer_id());
+  }
+
+  #[test]
+  fn relay_circuit_addresses_survive_the_round_trip() {
+    let relay = "/dns4/relay.example.org/tcp/41337/p2p/12D3KooWDpJ7As7BWAwRMfu1VU2WCvWJC4Fuvh1QvUiKbjEXMNsK/p2p-circuit".to_string();
+    let (_, code) = fresh_code("Alice", &[relay.clone()]);
+    assert_eq!(decode(&code).unwrap().addrs, vec![relay]);
+  }
 }

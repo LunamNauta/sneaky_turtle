@@ -8,7 +8,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import type {
   AccountInfo, AccountStatus, AddContactResult, AppSettings, Contact, ContactCodeInfo,
-  ContactPreview, Conversation, GroupDetail, Message, NetworkStatus,
+  ConnectionTest, ContactPreview, Conversation, GroupDetail, Message, NetworkStatus,
 } from './types';
 
 /** @brief Turns whatever `invoke` rejected with into text for a toast. */
@@ -63,4 +63,9 @@ export const api = {
   getSettings: () => invoke<AppSettings>('get_settings'),
   updateSettings: (settings: AppSettings) => invoke<AppSettings>('update_settings', { settings }),
   networkStatus: () => invoke<NetworkStatus>('network_status'),
+  /** Adds a relay from an invite (`STR1:...`) or a plain address; no restart needed. */
+  addRelay: (invite: string) => invoke<AppSettings>('add_relay', { invite }),
+  removeRelay: (peerId: string) => invoke<AppSettings>('remove_relay', { peerId }),
+  /** Connects to a contact once and explains how, or why not. */
+  testConnection: (peerId: string) => invoke<ConnectionTest>('test_connection', { peerId }),
 };

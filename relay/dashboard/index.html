@@ -1,0 +1,471 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SneakyTurtle Relay</title>
+<style>
+  /* Palette: same grey/green as the app (src/theme/palette.ts). Change colours here only. */
+  :root {
+    --bg: #0d100f;
+    --panel: #131716;
+    --surface: #1a1f1d;
+    --border: #2a312e;
+    --text: #e8efeb;
+    --muted: #9aa8a1;
+    --faint: #66726c;
+    --accent: #5bd08c;
+    --accent-strong: #2fa96a;
+    --accent-soft: rgba(91, 208, 140, 0.14);
+    --on-accent: #06160d;
+    --danger: #ff6b6b;
+    --danger-soft: rgba(255, 107, 107, 0.14);
+    --warning: #f2b84b;
+    --radius: 14px;
+    --mono: ui-monospace, "SF Mono", "Cascadia Mono", Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font: 15px/1.5 Inter, "Segoe UI", system-ui, -apple-system, Roboto, sans-serif;
+  }
+  header {
+    display: flex; align-items: center; gap: 12px; padding: 16px 24px;
+    border-bottom: 1px solid var(--border); background: var(--panel);
+  }
+  header h1 { font-size: 18px; margin: 0; flex: 1; }
+  header .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--faint); }
+  header .dot.ok { background: var(--accent); box-shadow: 0 0 8px var(--accent); }
+  header .dot.bad { background: var(--danger); }
+  main { max-width: 1040px; margin: 0 auto; padding: 24px; display: grid; gap: 20px; }
+  section {
+    background: var(--panel); border: 1px solid var(--border);
+    border-radius: var(--radius); padding: 20px;
+  }
+  h2 { font-size: 13px; letter-spacing: .08em; text-transform: uppercase; color: var(--muted); margin: 0 0 14px; }
+  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 12px; }
+  .card { background: var(--surface); border-radius: 10px; padding: 12px 14px; }
+  .card .v { font-size: 24px; font-weight: 600; color: var(--accent); }
+  .card .k { font-size: 12px; color: var(--muted); }
+  .mono { font-family: var(--mono); font-size: 13px; word-break: break-all; }
+  .muted { color: var(--muted); }
+  .row { display: flex; gap: 8px; align-items: center; margin: 6px 0; }
+  .row .mono { flex: 1; background: var(--surface); padding: 8px 10px; border-radius: 8px; }
+  button {
+    font: inherit; cursor: pointer; border: 1px solid var(--border); color: var(--text);
+    background: var(--surface); border-radius: 10px; padding: 8px 14px;
+  }
+  button:hover { border-color: var(--accent); }
+  button.primary { background: var(--accent); color: var(--on-accent); border-color: var(--accent); font-weight: 600; }
+  button.primary:hover { background: var(--accent-strong); }
+  button.small { padding: 4px 10px; font-size: 13px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 14px 20px; }
+  label { display: grid; gap: 4px; font-size: 13px; color: var(--muted); }
+  label.check { display: flex; gap: 8px; align-items: center; color: var(--text); font-size: 15px; }
+  input[type=text], input[type=password], input[type=number], textarea {
+    font: inherit; color: var(--text); background: var(--surface); width: 100%;
+    border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px;
+  }
+  textarea { min-height: 96px; font-family: var(--mono); font-size: 13px; resize: vertical; }
+  input:focus, textarea:focus { outline: none; border-color: var(--accent); }
+  input[type=checkbox] { accent-color: var(--accent); width: 18px; height: 18px; }
+  .hint { font-size: 12px; color: var(--faint); }
+  .msg { padding: 10px 12px; border-radius: 10px; margin-top: 12px; display: none; }
+  .msg.ok { display: block; background: var(--accent-soft); color: var(--accent); }
+  .msg.err { display: block; background: var(--danger-soft); color: var(--danger); }
+  .banner.warn { background: rgba(242, 184, 75, 0.14); color: var(--warning); }
+  .banner { background: var(--danger-soft); color: var(--danger); padding: 10px 14px; border-radius: 10px; margin-bottom: 14px; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th { text-align: left; color: var(--muted); font-weight: 500; padding: 6px 8px; }
+  td { padding: 6px 8px; border-top: 1px solid var(--border); vertical-align: top; }
+  .tag { font-size: 11px; padding: 2px 8px; border-radius: 99px; background: var(--accent-soft); color: var(--accent); }
+  .log { max-height: 320px; overflow: auto; }
+  .login { max-width: 380px; margin: 12vh auto; }
+  .login input { margin: 12px 0; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<header>
+  <span id="dot" class="dot"></span>
+  <h1>SneakyTurtle Relay</h1>
+  <span id="version" class="muted"></span>
+  <button id="logout" class="small" hidden>Sign out</button>
+</header>
+
+<!-- Sign in ------------------------------------------------------------------------------ -->
+<div id="login" class="login">
+  <section>
+    <h2>Sign in</h2>
+    <div class="muted">Enter the dashboard token. On the server run <span class="mono">sneakyturtle-relay --show-token</span>.</div>
+    <input id="token" type="password" placeholder="Dashboard token" autocomplete="current-password">
+    <button id="signin" class="primary">Sign in</button>
+    <div id="login-msg" class="msg"></div>
+  </section>
+</div>
+
+<!-- Dashboard ---------------------------------------------------------------------------- -->
+<main id="app" hidden>
+  <section>
+    <h2>Status</h2>
+    <div id="error" class="banner" hidden></div>
+    <div class="cards">
+      <div class="card"><div class="v" id="c-up">-</div><div class="k">Uptime</div></div>
+      <div class="card"><div class="v" id="c-conn">-</div><div class="k">Connected peers</div></div>
+      <div class="card"><div class="v" id="c-res">-</div><div class="k">Reservations</div></div>
+      <div class="card"><div class="v" id="c-circ">-</div><div class="k">Open relayed links</div></div>
+      <div class="card"><div class="v" id="c-total">-</div><div class="k">Relayed links so far</div></div>
+      <div class="card"><div class="v" id="c-mail">-</div><div class="k" id="c-mail-k">Messages waiting</div></div>
+    </div>
+    <p class="muted">Relay peer ID</p>
+    <div class="row"><span class="mono" id="peer-id"></span><button class="small" data-copy-from="peer-id">Copy</button></div>
+  </section>
+
+  <section>
+    <h2>Add this relay in the app</h2>
+    <div class="muted">In SneakyTurtle open Settings, tap <b>Add relay</b>, and scan this code or paste the text below. The invite holds only this server's public addresses, never the dashboard token.</div>
+    <div id="invite-box" hidden>
+      <div class="row"><img id="invite-qr" alt="QR code of the relay invite" width="220" height="220" style="background:#fff;border-radius:8px;padding:4px"></div>
+      <div class="row"><span class="mono" id="invite" style="word-break:break-all"></span><button class="small" data-copy-from="invite">Copy</button></div>
+    </div>
+    <div class="muted" style="margin-top:12px">Or add one address by hand (Settings, Relay nodes). TCP is the safest choice; QUIC is faster where UDP is allowed:</div>
+    <div id="nohost" class="banner warn" hidden>
+      No public host is set, so this relay cannot accept reservations yet: libp2p has no address to hand out
+      to clients. Enter this server's public IP or DNS name under "Public hosts" below and save.
+    </div>
+    <div id="shareable"></div>
+    <div id="detected" hidden>
+      <p class="muted">No public host is configured yet. Clients see this server at:</p>
+      <div id="detected-list"></div>
+      <div class="hint">Click one to use it, or enter a DNS name below. A DNS name survives IP changes.</div>
+    </div>
+  </section>
+
+  <section>
+    <h2>Settings</h2>
+    <div class="grid">
+      <label>Port (TCP and UDP)
+        <input id="listen_port" type="number" min="1" max="65535">
+        <span class="hint">Open both protocols in the firewall.</span>
+      </label>
+      <label>Max connections
+        <input id="max_connections" type="number" min="1">
+      </label>
+      <label>Max reservations (total)
+        <input id="max_reservations" type="number" min="1">
+        <span class="hint">Clients that can be reachable through this relay.</span>
+      </label>
+      <label>Max reservations per peer
+        <input id="max_reservations_per_peer" type="number" min="1">
+      </label>
+      <label>Reservation lifetime (seconds)
+        <input id="reservation_duration_secs" type="number" min="30">
+        <span class="hint">Clients renew automatically.</span>
+      </label>
+      <label>Max relayed links (total)
+        <input id="max_circuits" type="number" min="1">
+      </label>
+      <label>Max relayed links per peer
+        <input id="max_circuits_per_peer" type="number" min="1">
+      </label>
+      <label>Relayed link duration (seconds)
+        <input id="max_circuit_duration_secs" type="number" min="10">
+      </label>
+      <label>Relayed link data limit (bytes, 0 = unlimited)
+        <input id="max_circuit_bytes" type="number" min="0">
+      </label>
+    </div>
+
+    <p></p>
+    <label>Public hosts (one per line: IP address or DNS name)
+      <textarea id="public_hosts" placeholder="relay.example.org"></textarea>
+      <span class="hint">Only used to build the addresses above. The relay listens on every interface regardless.</span>
+    </label>
+
+    <p></p>
+    <label class="check"><input id="log_peers" type="checkbox"> Show who connects (full peer IDs and IP addresses)</label>
+    <div class="hint">Off by default. A relay must know who connects in order to forward traffic, but it does not need to keep a record of who talks to whom. With this off, the table and the log show short ids and no IP addresses.</div>
+    <p></p>
+    <label class="check"><input id="mailbox_enabled" type="checkbox"> Keep messages for contacts who are offline (mailbox)</label>
+    <div class="hint">Messages are end-to-end encrypted before they reach this server, so the relay stores unreadable blobs. It sees who collects them and when, and how large they are (rounded up), but not what they say or who wrote them. Nothing is kept longer than the lifetime below.</div>
+    <div class="grid">
+      <label>Keep for (hours)
+        <input id="mailbox_ttl_hours" type="number" min="1">
+      </label>
+      <label>Messages per person
+        <input id="mailbox_max_items" type="number" min="1">
+      </label>
+      <label>Bytes per person
+        <input id="mailbox_max_bytes" type="number" min="65536">
+      </label>
+      <label>Bytes in total
+        <input id="mailbox_total_bytes" type="number" min="1048576">
+      </label>
+    </div>
+    <p></p>
+    <label class="check"><input id="allowlist_enabled" type="checkbox"> Only allow listed peers (private relay)</label>
+    <label>Allowed peer IDs (one per line)
+      <textarea id="allowlist" placeholder="12D3KooW..."></textarea>
+      <span class="hint">Copy a peer ID from the app under Settings. Changes to this list apply instantly.</span>
+    </label>
+
+    <p><button id="save" class="primary">Save and apply</button></p>
+    <div id="save-msg" class="msg"></div>
+  </section>
+
+  <section>
+    <h2>Connected peers</h2>
+    <table>
+      <thead><tr><th>Peer</th><th>Address</th><th>Software</th><th>Since</th><th></th></tr></thead>
+      <tbody id="peers"></tbody>
+    </table>
+    <div id="no-peers" class="muted" hidden>Nobody connected right now.</div>
+  </section>
+
+  <section>
+    <h2>Activity</h2>
+    <div class="log">
+      <table><tbody id="events"></tbody></table>
+    </div>
+  </section>
+</main>
+
+<script>
+"use strict";
+// All dynamic text is inserted with textContent, never innerHTML, so peer-supplied strings
+// (agent names, IDs) cannot inject markup.
+
+const $ = (id) => document.getElementById(id);
+const NUMBER_FIELDS = [
+  "listen_port", "max_connections", "max_reservations", "max_reservations_per_peer",
+  "reservation_duration_secs", "max_circuits", "max_circuits_per_peer",
+  "max_circuit_duration_secs", "max_circuit_bytes",
+  "mailbox_ttl_hours", "mailbox_max_items", "mailbox_max_bytes", "mailbox_total_bytes",
+];
+const POLL_MS = 3000;
+
+let token = sessionStorage.getItem("relay-token") || "";
+let timer = null;
+let formLoaded = false;
+// Set once the operator edits the form, so a refresh never overwrites unsaved input.
+let dirty = false;
+
+async function api(path, options = {}) {
+  const response = await fetch(path, {
+    ...options,
+    headers: { ...(options.headers || {}), Authorization: "Bearer " + token, "Content-Type": "application/json" },
+  });
+  const body = await response.json().catch(() => ({}));
+  if (response.status === 401) { signOut("Wrong token."); throw new Error("unauthorised"); }
+  if (!response.ok) throw new Error(body.error || ("HTTP " + response.status));
+  return body;
+}
+
+function show(el, kind, text) {
+  el.textContent = text;
+  el.className = "msg " + kind;
+}
+
+function signOut(message) {
+  clearInterval(timer);
+  sessionStorage.removeItem("relay-token");
+  token = "";
+  formLoaded = false;
+  dirty = false;
+  $("app").hidden = true;
+  $("logout").hidden = true;
+  $("login").hidden = false;
+  if (message) show($("login-msg"), "err", message);
+}
+
+async function signIn() {
+  token = $("token").value.trim() || token;
+  if (!token) return;
+  try {
+    await refresh();
+    sessionStorage.setItem("relay-token", token);
+    $("login").hidden = true;
+    $("app").hidden = false;
+    $("logout").hidden = false;
+    $("token").value = "";
+    $("login-msg").className = "msg";
+    clearInterval(timer);
+    timer = setInterval(() => refresh().catch(() => {}), POLL_MS);
+  } catch (e) {
+    if (e.message !== "unauthorised") show($("login-msg"), "err", e.message);
+  }
+}
+
+function fmtDuration(secs) {
+  const d = Math.floor(secs / 86400), h = Math.floor(secs % 86400 / 3600), m = Math.floor(secs % 3600 / 60);
+  if (d) return d + "d " + h + "h";
+  if (h) return h + "h " + m + "m";
+  return m + "m " + (secs % 60) + "s";
+}
+const fmtTime = (ts) => new Date(ts * 1000).toLocaleString();
+const lines = (text) => text.split("\n").map((s) => s.trim()).filter(Boolean);
+
+/** Builds `<tag class>text</tag>` safely. */
+function el(tag, text, className) {
+  const node = document.createElement(tag);
+  if (text !== undefined) node.textContent = text;
+  if (className) node.className = className;
+  return node;
+}
+
+async function copy(text, button) {
+  try {
+    await navigator.clipboard.writeText(text);
+  } catch {
+    // Clipboard API needs HTTPS or localhost; fall back to a temporary selection.
+    const area = document.createElement("textarea");
+    area.value = text; document.body.appendChild(area); area.select();
+    document.execCommand("copy"); area.remove();
+  }
+  const old = button.textContent;
+  button.textContent = "Copied";
+  setTimeout(() => { button.textContent = old; }, 1200);
+}
+
+function addressRow(text) {
+  const row = el("div", undefined, "row");
+  row.append(el("span", text, "mono"));
+  const button = el("button", "Copy", "small");
+  button.onclick = () => copy(text, button);
+  row.append(button);
+  return row;
+}
+
+async function refresh() {
+  const [status, config] = await Promise.all([
+    api("/api/status"),
+    formLoaded ? Promise.resolve(null) : api("/api/config"),
+  ]);
+  renderStatus(status);
+  if (config) { fillForm(config); formLoaded = true; }
+}
+
+let shownInvite = null;
+let qrUrl = null;
+/** Shows the invite text and fetches its QR code (an <img> cannot send the token, so use fetch). */
+async function showInvite(invite) {
+  $("invite-box").hidden = !invite;
+  if (!invite || invite === shownInvite) return;
+  shownInvite = invite;
+  $("invite").textContent = invite;
+  try {
+    const response = await fetch("/api/invite.svg", { headers: { Authorization: "Bearer " + token } });
+    if (!response.ok) return;
+    const url = URL.createObjectURL(await response.blob());
+    if (qrUrl) URL.revokeObjectURL(qrUrl);
+    qrUrl = url;
+    $("invite-qr").src = url;
+  } catch (e) { /* the text invite still works */ }
+}
+
+function fmtBytes(n) {
+  if (n < 1024) return n + " B";
+  if (n < 1024 * 1024) return (n / 1024).toFixed(1) + " KiB";
+  return (n / 1024 / 1024).toFixed(1) + " MiB";
+}
+
+function renderStatus(s) {
+  $("version").textContent = "v" + s.version;
+  $("dot").className = "dot " + (s.error ? "bad" : "ok");
+  $("c-up").textContent = fmtDuration(s.uptime_secs);
+  $("c-conn").textContent = s.connected;
+  $("c-res").textContent = s.reservations;
+  $("c-circ").textContent = s.open_circuits;
+  $("c-total").textContent = s.counters.circuits_accepted;
+  $("c-mail").textContent = s.mailbox.items;
+  $("c-mail-k").textContent = s.mailbox.items === 1 ? "Message waiting (" + fmtBytes(s.mailbox.bytes) + ")" : "Messages waiting (" + fmtBytes(s.mailbox.bytes) + ")";
+  $("peer-id").textContent = s.peer_id;
+
+  $("error").hidden = !s.error;
+  $("error").textContent = s.error ? "The relay is not running: " + s.error : "";
+
+  const shareable = $("shareable");
+  shareable.replaceChildren(...s.shareable.map(addressRow));
+  showInvite(s.invite);
+
+  const detected = $("detected-list");
+  detected.replaceChildren();
+  if (s.shareable.length === 0 && s.detected_hosts.length > 0) {
+    for (const ip of s.detected_hosts) {
+      const b = el("button", "Use " + ip, "small");
+      b.onclick = () => {
+        const box = $("public_hosts");
+        box.value = (box.value.trim() + "\n" + ip).trim();
+        dirty = true;
+        box.focus();
+      };
+      detected.append(b, " ");
+    }
+  }
+  $("detected").hidden = !(s.shareable.length === 0);
+  $("nohost").hidden = s.shareable.length > 0;
+  if (s.shareable.length === 0 && s.detected_hosts.length === 0) {
+    detected.append(el("span", "Nobody has connected yet, so the public address is not known.", "muted"));
+  }
+
+  const peers = $("peers");
+  peers.replaceChildren(...s.peers.map((p) => {
+    const tr = el("tr");
+    tr.append(el("td", p.peer_id, "mono"), el("td", p.addr, "mono"), el("td", p.agent || "-"), el("td", fmtTime(p.since)));
+    const flag = el("td");
+    if (p.has_reservation) flag.append(el("span", "reserved", "tag"));
+    tr.append(flag);
+    return tr;
+  }));
+  $("no-peers").hidden = s.peers.length > 0;
+
+  $("events").replaceChildren(...s.events.map((e) => {
+    const tr = el("tr");
+    tr.append(el("td", new Date(e.ts * 1000).toLocaleTimeString(), "muted"), el("td", e.kind, "muted"), el("td", e.message, "mono"));
+    return tr;
+  }));
+}
+
+function fillForm(c) {
+  for (const id of NUMBER_FIELDS) $(id).value = c[id];
+  $("public_hosts").value = c.public_hosts.join("\n");
+  $("allowlist_enabled").checked = c.allowlist_enabled;
+  $("log_peers").checked = c.log_peers;
+  $("mailbox_enabled").checked = c.mailbox_enabled;
+  $("allowlist").value = c.allowlist.join("\n");
+  dirty = false;
+}
+
+async function save() {
+  const config = {
+    public_hosts: lines($("public_hosts").value),
+    allowlist_enabled: $("allowlist_enabled").checked,
+    log_peers: $("log_peers").checked,
+    mailbox_enabled: $("mailbox_enabled").checked,
+    allowlist: lines($("allowlist").value),
+  };
+  for (const id of NUMBER_FIELDS) config[id] = Number($(id).value);
+  const box = $("save-msg");
+  try {
+    const result = await api("/api/config", { method: "PUT", body: JSON.stringify(config) });
+    fillForm(result.config);
+    show(box, "ok", result.restarted
+      ? "Saved. The network layer restarted; connected apps reconnect within a few seconds."
+      : "Saved and applied.");
+    await refresh();
+  } catch (e) {
+    if (e.message !== "unauthorised") show(box, "err", e.message);
+  }
+}
+
+$("signin").onclick = signIn;
+$("token").onkeydown = (e) => { if (e.key === "Enter") signIn(); };
+$("logout").onclick = () => signOut();
+$("save").onclick = save;
+document.querySelectorAll("input, textarea").forEach((n) => n.addEventListener("input", () => { dirty = true; }));
+document.querySelectorAll("[data-copy-from]").forEach((b) => { b.onclick = () => copy($(b.dataset.copyFrom).textContent, b); });
+
+if (token) signIn();
+</script>
+</body>
+</html>

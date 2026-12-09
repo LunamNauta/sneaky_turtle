@@ -2,7 +2,8 @@
  * @file StatusTicks.tsx
  * @brief Delivery indicator next to the time of outgoing messages.
  *
- *  sending -> clock   sent -> one tick   delivered -> two ticks   read -> two accent ticks
+ *  sending -> clock   sent -> one tick (left at a relay for an offline contact)
+ *  delivered -> two ticks   read -> two accent ticks
  *  failed  -> alert
  */
 import type { MessageStatus } from '../api/types';
@@ -13,7 +14,11 @@ export function StatusTicks({ status }: { status: MessageStatus }) {
     case 'sending':
       return <Icon name="clock" size={14} className="tick sending" />;
     case 'sent':
-      return <Icon name="check" size={14} className="tick" />;
+      return (
+        <span title="Sent. Your contact has not received it yet.">
+          <Icon name="check" size={14} className="tick" />
+        </span>
+      );
     case 'delivered':
       return <Icon name="checkCheck" size={14} className="tick" />;
     case 'read':

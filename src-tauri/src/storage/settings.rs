@@ -24,11 +24,19 @@ pub struct AppSettings {
   pub relay_nodes: Vec<String>,
   /// Offer this device as a relay for other people.
   pub act_as_relay: bool,
+  /// Announce ourselves on the local network (mDNS) so contacts on the same Wi-Fi are found
+  /// without any server. The announcement is visible to everybody on that network, so people
+  /// on shared or public Wi-Fi may prefer to switch it off.
+  pub lan_discovery: bool,
+  /// Leave messages for offline contacts in a relay's mailbox, and collect ours there.
+  /// Messages stay end-to-end encrypted; the relay learns only that *someone* left something
+  /// for *you* (see `chat::mailbox`).
+  pub use_mailbox: bool,
 }
 
 impl Default for AppSettings {
   fn default() -> Self {
-    Self { listen_port: 41337, external_addrs: vec![], relay_nodes: vec![], act_as_relay: false }
+    Self { listen_port: 41337, external_addrs: vec![], relay_nodes: vec![], act_as_relay: false, lan_discovery: true, use_mailbox: true }
   }
 }
 

@@ -328,8 +328,210 @@ pub fn retryable_direct(conn: &Connection, peer_id: &str, since_ts: i64, stuck_b
   Ok(ids)
 }
 
+/// @brief 1-1 messages to `peer_id` that were left in a relay mailbox (`sent`, never acknowledged).
+///        When the contact connects, sending them again turns them `delivered`.
+pub fn left_with_relay(conn: &Connection, peer_id: &str, since_ts: i64) -> AppResult<Vec<String>> {
+  let mut stmt = conn.prepare(
+    "SELECT id FROM messages
+      WHERE conversation = ?1 AND outgoing = 1 AND ts >= ?2 AND status = 'sent'
+      ORDER BY ts LIMIT 200",
+  )?;
+  let ids = stmt.query_map(params![format!("dm:{peer_id}"), since_ts], |r| r.get(0))?.collect::<Result<Vec<String>, _>>()?;
+  Ok(ids)
+}
+
 /// @brief Current status of a message.
 pub fn status(conn: &Connection, id: &str) -> AppResult<Option<MessageStatus>> {
   let s: Option<String> = conn.query_row("SELECT status FROM messages WHERE id = ?1", [id], |r| r.get(0)).optional()?;
   Ok(s.map(|s| MessageStatus::parse(&s)))
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use crate::storage::Db;
+
+  fn setup() -> (Db, FieldCipher) {
+    (Db::open_in_memory().unwrap(), FieldCipher::new(&[7u8; 32]))
+  }
+
+  fn msg(id: &str, conv: &str, ts: i64, outgoing: bool, status: MessageStatus) -> Message {
+    Message {
+      id: id.into(),
+      conversation: conv.into(),
+      sender: "peer-a".into(),
+      body: format!("body of {id}"),
+      ts,
+      outgoing,
+      status,
+    }
+  }
+
+  fn put(db: &Db, cipher: &FieldCipher, m: &Message) {
+    db.with(|c| insert(c, cipher, m)).unwrap();
+  }
+
+  #[test]
+  fn message_round_trips_including_unicode() {
+    let (db, cipher) = setup();
+    let mut m = msg("m1", "dm:a", 10, true, MessageStatus::Sending);
+    m.body = "héllo 🐢 مرحبا".into();
+    put(&db, &cipher, &m);
+    let back = db.with(|c| get(c, &cipher, "m1")).unwrap().unwrap();
+    assert_eq!((back.body.as_str(), back.ts, back.outgoing, back.status), (m.body.as_str(), 10, true, MessageStatus::Sending));
+    assert!(db.with(|c| get(c, &cipher, "missing")).unwrap().is_none());
+  }
+
+  #[test]
+  fn duplicate_ids_are_ignored_and_keep_the_first_body() {
+    let (db, cipher) = setup();
+    assert!(db.with(|c| insert(c, &cipher, &msg("m1", "dm:a", 1, false, MessageStatus::Received))).unwrap());
+    let mut again = msg("m1", "dm:a", 2, false, MessageStatus::Received);
+    again.body = "different".into();
+    assert!(!db.with(|c| insert(c, &cipher, &again)).unwrap(), "second insert reports 'not new'");
+    assert_eq!(db.with(|c| get(c, &cipher, "m1")).unwrap().unwrap().body, "body of m1");
+  }
+
+  #[test]
+  fn body_is_encrypted_at_rest() {
+    let (db, cipher) = setup();
+    let mut m = msg("m1", "dm:a", 1, true, MessageStatus::Sent);
+    m.body = "top secret plan".into();
+    put(&db, &cipher, &m);
+    let raw: Vec<u8> = db.with(|c| Ok(c.query_row("SELECT body FROM messages WHERE id = 'm1'", [], |r| r.get(0))?)).unwrap();
+    assert!(!raw.windows(15).any(|w| w == b"top secret plan"), "plaintext found in the database");
+  }
+
+  #[test]
+  fn a_body_copied_into_another_row_is_not_readable() {
+    // The message id is the AEAD "associated data", so blobs cannot be moved between rows.
+    let (db, cipher) = setup();
+    put(&db, &cipher, &msg("m1", "dm:a", 1, true, MessageStatus::Sent));
+    put(&db, &cipher, &msg("m2", "dm:a", 2, true, MessageStatus::Sent));
+    db.with(|c| {
+      c.execute("UPDATE messages SET body = (SELECT body FROM messages WHERE id = 'm1') WHERE id = 'm2'", [])?;
+      Ok(())
+    }).unwrap();
+    assert_eq!(db.with(|c| get(c, &cipher, "m2")).unwrap().unwrap().body, "[unreadable message]");
+  }
+
+  #[test]
+  fn wrong_key_yields_a_placeholder_not_a_crash() {
+    let (db, cipher) = setup();
+    put(&db, &cipher, &msg("m1", "dm:a", 1, true, MessageStatus::Sent));
+    let other = FieldCipher::new(&[8u8; 32]);
+    assert_eq!(db.with(|c| get(c, &other, "m1")).unwrap().unwrap().body, "[unreadable message]");
+  }
+
+  #[test]
+  fn list_is_oldest_first_paginated_and_per_conversation() {
+    let (db, cipher) = setup();
+    for ts in 1..=10 {
+      put(&db, &cipher, &msg(&format!("a{ts}"), "dm:a", ts, false, MessageStatus::Read));
+    }
+    put(&db, &cipher, &msg("b1", "dm:b", 5, false, MessageStatus::Read));
+
+    let page1 = db.with(|c| list(c, &cipher, "dm:a", 3, None)).unwrap();
+    assert_eq!(page1.iter().map(|m| m.ts).collect::<Vec<_>>(), vec![8, 9, 10]);
+    let page2 = db.with(|c| list(c, &cipher, "dm:a", 3, Some(8))).unwrap();
+    assert_eq!(page2.iter().map(|m| m.ts).collect::<Vec<_>>(), vec![5, 6, 7]);
+    assert_eq!(db.with(|c| list(c, &cipher, "dm:b", 50, None)).unwrap().len(), 1);
+    assert!(db.with(|c| list(c, &cipher, "dm:none", 50, None)).unwrap().is_empty());
+    assert_eq!(db.with(|c| last(c, &cipher, "dm:a")).unwrap().unwrap().id, "a10");
+  }
+
+  #[test]
+  fn unread_count_and_mark_read() {
+    let (db, cipher) = setup();
+    for i in 0..3 {
+      put(&db, &cipher, &msg(&format!("in{i}"), "dm:a", i, false, MessageStatus::Received));
+    }
+    put(&db, &cipher, &msg("out", "dm:a", 9, true, MessageStatus::Sent));
+    assert_eq!(db.with(|c| unread_count(c, "dm:a")).unwrap(), 3, "own messages are never unread");
+
+    let changed = db.with(|c| mark_read(c, "dm:a", true)).unwrap();
+    assert_eq!(changed.len(), 3);
+    assert_eq!(db.with(|c| unread_count(c, "dm:a")).unwrap(), 0);
+    assert_eq!(db.with(|c| pending_receipts(c, "peer-a")).unwrap().len(), 3, "a receipt is owed for each");
+    assert_eq!(db.with(|c| receipt_senders(c, "dm:a")).unwrap(), vec!["peer-a".to_string()]);
+
+    db.with(|c| clear_receipts(c, &changed)).unwrap();
+    assert!(db.with(|c| pending_receipts(c, "peer-a")).unwrap().is_empty());
+    assert!(db.with(|c| mark_read(c, "dm:a", true)).unwrap().is_empty(), "nothing left to mark");
+  }
+
+  #[test]
+  fn marking_read_without_receipts_queues_none() {
+    let (db, cipher) = setup();
+    put(&db, &cipher, &msg("in", "grp:g", 1, false, MessageStatus::Received));
+    db.with(|c| mark_read(c, "grp:g", false)).unwrap();
+    assert!(db.with(|c| pending_receipts(c, "peer-a")).unwrap().is_empty());
+  }
+
+  #[test]
+  fn status_only_moves_forward() {
+    let (db, cipher) = setup();
+    put(&db, &cipher, &msg("m", "dm:a", 1, true, MessageStatus::Sending));
+    let adv = |next| db.with(|c| advance_status(c, "m", next)).unwrap();
+    let now = || db.with(|c| status(c, "m")).unwrap().unwrap();
+
+    assert!(adv(MessageStatus::Sent));
+    assert!(adv(MessageStatus::Delivered));
+    assert!(adv(MessageStatus::Read));
+    assert!(!adv(MessageStatus::Delivered), "read must not go back to delivered");
+    assert!(!adv(MessageStatus::Sent));
+    assert!(!adv(MessageStatus::Read), "same status is not a change");
+    assert!(!adv(MessageStatus::Failed), "a read message cannot fail");
+    assert_eq!(now(), MessageStatus::Read);
+  }
+
+  #[test]
+  fn failed_applies_only_while_sending_and_can_be_forced_back() {
+    let (db, cipher) = setup();
+    put(&db, &cipher, &msg("a", "dm:a", 1, true, MessageStatus::Sending));
+    put(&db, &cipher, &msg("b", "dm:a", 2, true, MessageStatus::Sent));
+    assert!(db.with(|c| advance_status(c, "a", MessageStatus::Failed)).unwrap());
+    assert!(!db.with(|c| advance_status(c, "b", MessageStatus::Failed)).unwrap());
+
+    // "Resend" by the user resets the status explicitly.
+    db.with(|c| force_status(c, "a", MessageStatus::Sending)).unwrap();
+    assert_eq!(db.with(|c| status(c, "a")).unwrap(), Some(MessageStatus::Sending));
+    assert!(!db.with(|c| advance_status(c, "unknown", MessageStatus::Sent)).unwrap());
+  }
+
+  #[test]
+  fn deleting_a_conversation_leaves_others_alone() {
+    let (db, cipher) = setup();
+    put(&db, &cipher, &msg("a1", "dm:a", 1, false, MessageStatus::Read));
+    put(&db, &cipher, &msg("b1", "dm:b", 1, false, MessageStatus::Read));
+    db.with(|c| delete_conversation(c, "dm:a")).unwrap();
+    assert!(db.with(|c| get(c, &cipher, "a1")).unwrap().is_none());
+    assert!(db.with(|c| get(c, &cipher, "b1")).unwrap().is_some());
+  }
+
+  #[test]
+  fn group_delivery_counts_track_each_member() {
+    let (db, cipher) = setup();
+    put(&db, &cipher, &msg("gm", "grp:g", 1, true, MessageStatus::Sent));
+    let members = vec!["p1".to_string(), "p2".to_string()];
+    db.with(|c| init_delivery(c, "gm", &members)).unwrap();
+    assert_eq!(db.with(|c| pending_peers(c, "gm")).unwrap().len(), 2);
+
+    assert!(db.with(|c| set_delivery(c, "gm", "p1", false)).unwrap());
+    assert!(!db.with(|c| set_delivery(c, "gm", "stranger", false)).unwrap(), "only addressed peers count");
+    assert_eq!(db.with(|c| pending_peers(c, "gm")).unwrap(), vec!["p2".to_string()]);
+
+    db.with(|c| drop_delivery(c, "gm", "p2")).unwrap();
+    assert!(db.with(|c| pending_peers(c, "gm")).unwrap().is_empty());
+  }
+
+  #[test]
+  fn deleting_a_message_removes_its_delivery_rows() {
+    let (db, cipher) = setup();
+    put(&db, &cipher, &msg("gm", "grp:g", 1, true, MessageStatus::Sent));
+    db.with(|c| init_delivery(c, "gm", &["p1".to_string()])).unwrap();
+    db.with(|c| delete_conversation(c, "grp:g")).unwrap();
+    let left: i64 = db.with(|c| Ok(c.query_row("SELECT COUNT(*) FROM message_delivery", [], |r| r.get(0))?)).unwrap();
+    assert_eq!(left, 0, "ON DELETE CASCADE must clean up");
+  }
 }

@@ -80,9 +80,19 @@ src-tauri/src/
   crypto/                    identity.rs (Ed25519), encryption.rs (sealed box), vault.rs (password keys)
   storage/                   schema.rs (migrations) + one module per table family
   dto.rs, events.rs, state.rs, error.rs
+relay/                       separate crate: headless relay server + web dashboard (see relay/README.md)
 ```
 Data flow: `React → api/commands.ts → Tauri command → chat/storage → network::NodeHandle`.
 Incoming: `libp2p → network/node.rs → chat/inbound.rs → SQLite → events.rs → store/useApp.ts`.
+
+## Running a relay on a server
+
+The desktop binary needs a display (GTK), so it cannot run on a headless server. Use the
+separate `relay/` crate instead: no UI, no GTK, one small binary, settings in a web dashboard.
+See [relay/README.md](relay/README.md). The relay dashboard shows an **invite** (text + QR code,
+`STR1:…`). Paste or scan it in the app under *Settings → Relay nodes*; one tap and the app keeps
+the relay reserved (re-reserving with back-off if it drops). Relays that your contacts use are
+offered as suggestions. Plain `/ip4/…/p2p/…` addresses still work.
 
 ## How it works
 
@@ -95,13 +105,33 @@ signed with the identity key, so it cannot be tampered with in transit. A key fi
 so two people can compare it verbally. Adding a contact is a handshake: *request → they accept →
 both sides store each other*. Only accepted contacts can message you.
 
-**Message protection** (three layers): libp2p Noise (transport) → payload encrypted to the
-recipient's X25519 key with a fresh ephemeral key per message → Ed25519 signature over the
-ciphertext, sender and recipient. The receiver verifies, then decrypts.
+**Message protection** (three layers): libp2p Noise (transport) → a *sealed-sender* envelope →
+the payload inside it. The envelope is one blob encrypted to the recipient's X25519 key (fresh
+ephemeral key per message). Sender, time, payload and the sender's Ed25519 signature are all
+*inside* it, and the signature also covers the recipient, so a blob cannot be passed on to
+somebody else. The blob names nobody and is padded to a size bucket (1 KiB, 2 KiB, 4 KiB, …),
+so a relay or an observer cannot tell who writes to whom or how long a message is. The
+receiver decrypts first, then looks the claimed sender up in its own contact list and verifies
+the signature with the stored key (`chat/sealed.rs`).
 
 **Delivery.** One request/response per message; the reply is the delivery ack. Read receipts are
-queued in SQLite and re-sent when the peer reconnects. There is **no store-and-forward**: if the
-contact is offline after 5 retries the message is marked *failed* and can be resent (UC-001 5A).
+queued in SQLite and re-sent when the peer reconnects. If the contact cannot be reached, the
+sealed envelope is left in a **relay mailbox** (see below) and the message shows one tick; with
+the mailbox off, or no relay that has one, it is marked *failed* after 5 retries and can be
+resent (UC-001 5A).
+
+**Relay mailbox (store-and-forward).** A relay with its mailbox switched on (default, on the
+standalone `relay/` server) keeps sealed envelopes for people who are offline. The sender leaves
+the blob at a relay the contact is reachable through (known from their addresses), or at one of
+its own; the recipient collects from its relays when one connects, when a reservation is granted
+and every 3 minutes, then deletes what it handled. The relay stores `tag → blob` where the tag
+is a hash of the recipient's PeerId; fetching and deleting only ever touch the connected peer's
+own mailbox (libp2p has authenticated it). Limits: 7 days, 500 messages / 16 MiB per person,
+512 MiB in total (dashboard). The relay learns that *something* was left for a PeerId, when,
+and its size bucket; not the sender and not the content. Mailbox items can be replayed by a
+malicious relay, which is why messages de-duplicate by id, old items (> 15 days) are refused and
+address updates are never accepted from a mailbox. A person who knows your PeerId can fill your
+mailbox up to its quota; use a private relay (peer allowlist) if that matters to you.
 
 **Groups.** Fan-out: the sender encrypts one copy per member. Membership is replicated; admins
 publish a new `epoch` and receivers only accept newer epochs from an admin in *their* copy.
@@ -111,7 +141,20 @@ Admins re-push state to members that were offline (`synced_epoch`).
 one of: a forwarded port / public IPv6 (list it under *Settings → Public addresses*; UPnP is
 attempted automatically), or a **relay** run by any friend with a public address
 (*Settings → Relay nodes* / *act as relay*; libp2p DCUtR then tries to hole-punch a direct link).
-On the same LAN, mDNS finds contacts automatically.
+On the same LAN, mDNS finds contacts automatically (a checkbox in *Settings* switches it off on shared Wi-Fi).
+
+*Self-healing.* The app watches relay reservations, network changes (Wi-Fi ↔ mobile), AutoNAT
+and hole-punch results. A dropped relay is re-reserved with exponential back-off (5 s → 5 min,
+QUIC before TCP); a publicly reachable device (AutoNAT) does not need a relay and stands it
+down. Contacts are re-dialled with a per-contact back-off, presence does not flap for short
+drops (4 s grace), and every contact shows how you are connected (*LAN / direct / relay*).
+*Contact info → Test connection* reports the path, round-trip time and a plain-language reason
+when it fails. Contacts learn your current addresses through an **encrypted** address update
+(`Payload::Addrs`, accepted contacts only), not through libp2p identify.
+
+**Metadata minimisation.** Identify advertises no listen addresses and no agent/version string,
+so a relay or any stranger you connect to learns only your public key. Relays log nothing about
+peers unless the operator enables `log_peers`.
 
 ## Theming
 
@@ -154,5 +197,10 @@ exception). To add a token: add it to `Palette` and both palettes, then use `var
 - **Group delivery and read receipts are tracked per member** (`message_delivery`). A message
   is `delivered` once one member acknowledged and `read` once every current member read it;
   the UI shows "2/5" or "3/5 read". Members who left or were removed stop counting.
+- **Metadata that remains.** Direct and relayed connections necessarily show the other side's
+  PeerId and IP address to the network path; a relay sees which PeerIds connect, when, and the
+  size bucket of mailbox traffic. Contact requests (name, keys, addresses) are not sealed because
+  the receiver does not know the sender yet; they only travel over the encrypted connection to
+  the person being added.
 - Metadata in SQLite (contacts, timestamps, group names) is not encrypted, only keys and message
   bodies. SQLCipher would close that.

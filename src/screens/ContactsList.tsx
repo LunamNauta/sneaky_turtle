@@ -5,6 +5,7 @@
 import { api, errorText } from '../api/commands';
 import { Avatar } from '../components/Avatar';
 import { Icon } from '../components/Icon';
+import { describePresence } from '../lib/format';
 import { useApp } from '../store/useApp';
 
 export function ContactsList() {
@@ -88,7 +89,7 @@ export function ContactsList() {
               <Avatar name={c.displayName} online={c.online} />
               <span className="row-main">
                 <strong>{c.displayName}</strong>
-                <span className="preview">{c.online ? 'Online' : 'Offline'}</span>
+                <span className="preview">{describePresence(c.online, c.path)}</span>
               </span>
             </button>
             <button

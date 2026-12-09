@@ -7,14 +7,14 @@ use futures::{ stream::FuturesUnordered, StreamExt };
 use libp2p::PeerId;
 use log::{ debug, error, warn };
 
-use super::{ group_sync, seal, update_status };
+use super::{ group_sync, mailbox, seal, update_status };
 use crate::{
   chat,
   error::{ AppError, AppResult },
   events::{ self, StatusEvent },
   network::{
     addr,
-    node::NodeHandle,
+    node::{ NetError, NodeHandle },
     protocol::{ Payload, WireRequest, WireResponse },
   },
   state::Core,
@@ -44,6 +44,72 @@ async fn send_sealed(
   }
 }
 
+/// @brief How a chat message got out of this device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Delivery {
+  /// The contact acknowledged it.
+  Acked,
+  /// The contact could not be reached; the sealed message waits in a relay mailbox.
+  Parked,
+}
+
+/// @brief Like `send_sealed`, but when the contact cannot be reached the sealed message is left
+///        in a relay mailbox (if the user allows it) instead of failing.
+///
+/// Only for chat messages: receipts, address updates and group logs are retried on reconnect.
+/// A contact that answered with a refusal, or runs an incompatible version, is not bypassed.
+async fn send_or_park(
+  core: &Core,
+  node: &NodeHandle,
+  peer_id: &str,
+  enc_public: &[u8],
+  addrs: &[String],
+  payload: &Payload,
+  allow_mailbox: bool,
+) -> AppResult<Delivery> {
+  let peer: PeerId = peer_id.parse().map_err(|_| AppError::Invalid("Invalid peer id".into()))?;
+  let envelope = seal(core, &peer, enc_public, payload)?;
+  let failure = match node.send(peer, addr::parse_all(addrs), WireRequest::Sealed(envelope.clone())).await {
+    Ok(WireResponse::Ack) => return Ok(Delivery::Acked),
+    Ok(WireResponse::Rejected(reason)) => return Err(AppError::Network(format!("Rejected by contact: {reason}"))),
+    Err(err) => err,
+  };
+  if allow_mailbox && !matches!(failure, NetError::Incompatible(_) | NetError::Rejected(_)) && mailbox::enabled(core) {
+    match mailbox::deposit(node, peer_id, addrs, &envelope).await {
+      mailbox::Left::Stored => return Ok(Delivery::Parked),
+      mailbox::Left::NotStored(why) => debug!("message for {peer_id} not parked: {why}"),
+    }
+  }
+  Err(AppError::Network(failure.to_string()))
+}
+
+// ---------------------------------------------------------------- addresses
+
+/// @brief Tells one accepted contact where we can currently be reached (encrypted).
+pub async fn send_addresses(core: &Core, node: &NodeHandle, contact: &Contact) {
+  let addrs = node.advertised_addrs();
+  if addrs.is_empty() || contact.state != ContactState::Accepted {
+    return;
+  }
+  if let Err(err) = send_sealed(core, node, &contact.peer_id, &contact.enc_public, &contact.addrs, &Payload::Addrs { addrs }).await {
+    debug!("could not send our addresses to {}: {err}", contact.peer_id);
+  }
+}
+
+/// @brief Pushes our current addresses to every contact that is online right now.
+///
+/// Called when our addresses change (new relay circuit, network switch). Contacts that are
+/// offline get them when they connect (`sync_peer`).
+pub async fn announce_addresses(core: Arc<Core>, node: NodeHandle) {
+  let list = core.db.with(|c| contacts::list(c)).unwrap_or_default();
+  for contact in list {
+    let online = contact.peer_id.parse::<PeerId>().map_or(false, |p| node.is_online(&p));
+    if online {
+      send_addresses(&core, &node, &contact).await;
+    }
+  }
+}
+
 // ---------------------------------------------------------------- chat messages
 
 /// @brief Starts delivering a stored message in the background.
@@ -52,21 +118,24 @@ async fn send_sealed(
 /// Used for new messages and for the user's "retry" action.
 pub fn spawn_delivery(core: Arc<Core>, node: NodeHandle, message_id: String) {
   tauri::async_runtime::spawn(async move {
-    if let Err(err) = deliver(&core, &node, &message_id).await {
+    if let Err(err) = deliver(&core, &node, &message_id, true).await {
       error!("delivery of {message_id} aborted: {err}");
     }
   });
 }
 
-async fn deliver(core: &Arc<Core>, node: &NodeHandle, id: &str) -> AppResult<()> {
+async fn deliver(core: &Arc<Core>, node: &NodeHandle, id: &str, allow_mailbox: bool) -> AppResult<()> {
   let msg = core
     .db
     .with(|c| messages::get(c, &core.cipher, id))?
     .ok_or_else(|| AppError::NotFound("Message".into()))?;
 
   if let Some(peer_id) = msg.conversation.strip_prefix("dm:") {
-    match deliver_direct(core, node, &msg, peer_id).await {
-      Ok(()) => update_status(core, &msg.id, &msg.conversation, MessageStatus::Delivered, None),
+    match deliver_direct(core, node, &msg, peer_id, allow_mailbox).await {
+      Ok(Delivery::Acked) => update_status(core, &msg.id, &msg.conversation, MessageStatus::Delivered, None),
+      // Waiting at a relay: one tick. It turns "delivered" when the contact connects (see
+      // `resend_for_peer`) or "read" when they read it.
+      Ok(Delivery::Parked) => update_status(core, &msg.id, &msg.conversation, MessageStatus::Sent, None),
       Err(err) => update_status(core, &msg.id, &msg.conversation, MessageStatus::Failed, Some(err.to_string())),
     }
   } else if let Some(group_id) = msg.conversation.strip_prefix("grp:") {
@@ -75,7 +144,7 @@ async fn deliver(core: &Arc<Core>, node: &NodeHandle, id: &str) -> AppResult<()>
   Ok(())
 }
 
-async fn deliver_direct(core: &Core, node: &NodeHandle, msg: &Message, peer_id: &str) -> AppResult<()> {
+async fn deliver_direct(core: &Core, node: &NodeHandle, msg: &Message, peer_id: &str, allow_mailbox: bool) -> AppResult<Delivery> {
   let contact = core
     .db
     .with(|c| contacts::get(c, peer_id))?
@@ -84,7 +153,7 @@ async fn deliver_direct(core: &Core, node: &NodeHandle, msg: &Message, peer_id: 
     return Err(AppError::Invalid("This contact has not accepted your request yet".into()));
   }
   let payload = Payload::Direct { id: msg.id.clone(), body: msg.body.clone() };
-  send_sealed(core, node, peer_id, &contact.enc_public, &contact.addrs, &payload).await
+  send_or_park(core, node, peer_id, &contact.enc_public, &contact.addrs, &payload, allow_mailbox).await
 }
 
 /// @brief Group messages are fanned out: one separately encrypted copy per member.
@@ -129,18 +198,22 @@ async fn deliver_group(core: &Arc<Core>, node: &NodeHandle, msg: &Message, group
     let (core, node) = (core.clone(), node.clone());
     let payload = Payload::GroupMessage { id: msg.id.clone(), group_id: group_id.to_string(), body: msg.body.clone() };
     sends.push(async move {
-      let result = send_sealed(&core, &node, &member.peer_id, &member.enc_public, &member.addrs, &payload).await;
+      let result = send_or_park(&core, &node, &member.peer_id, &member.enc_public, &member.addrs, &payload, true).await;
       (member.peer_id, result)
     });
   }
 
   let mut last_error: Option<String> = None;
+  let mut parked = false;
   while let Some((peer_id, result)) = sends.next().await {
     match result {
-      Ok(()) => {
+      Ok(Delivery::Acked) => {
         let _ = core.db.with(|c| messages::set_delivery(c, &msg.id, &peer_id, false));
         chat::refresh_group_message(core, &msg.id, &msg.conversation, None);
       }
+      // Waiting in a mailbox: that member stays "pending" so the copy is also sent directly
+      // (and acknowledged) as soon as they connect. Receivers de-duplicate by id.
+      Ok(Delivery::Parked) => parked = true,
       Err(err) => {
         debug!("group delivery to {peer_id} failed: {err}");
         last_error = Some(err.to_string());
@@ -154,7 +227,11 @@ async fn deliver_group(core: &Arc<Core>, node: &NodeHandle, msg: &Message, group
     .flatten()
     .map_or(0, |counts| counts.delivered);
   if reached == 0 {
-    update_status(core, &msg.id, &msg.conversation, MessageStatus::Failed, last_error);
+    if parked {
+      update_status(core, &msg.id, &msg.conversation, MessageStatus::Sent, None);
+    } else {
+      update_status(core, &msg.id, &msg.conversation, MessageStatus::Failed, last_error);
+    }
   }
 }
 
@@ -195,8 +272,18 @@ pub async fn resend_for_peer(core: &Arc<Core>, node: &NodeHandle, peer_id: &str)
         StatusEvent { id: id.clone(), conversation, status: MessageStatus::Sending.as_str().to_string(), error: None, delivery: None },
       );
     }
-    if let Err(err) = deliver(core, node, &id).await {
+    if let Err(err) = deliver(core, node, &id, false).await {
       debug!("could not resend {id} to {peer_id}: {err}");
+    }
+  }
+
+  // Messages parked in a relay mailbox: now that the contact is here, hand them over directly.
+  // They acknowledge (or, if already collected from the mailbox, de-duplicate) and the tick
+  // turns into "delivered".
+  let parked = core.db.with(|c| messages::left_with_relay(c, peer_id, since)).unwrap_or_default();
+  for id in parked {
+    if let Err(err) = deliver(core, node, &id, false).await {
+      debug!("could not hand over {id} to {peer_id}: {err}");
     }
   }
 }
@@ -218,7 +305,8 @@ async fn resend_group_copy(core: &Arc<Core>, node: &NodeHandle, id: &str, peer_i
   };
 
   let payload = Payload::GroupMessage { id: msg.id.clone(), group_id, body: msg.body.clone() };
-  send_sealed(core, node, peer_id, &member.enc_public, &member.addrs, &payload).await?;
+  // The member just connected: go direct only. (A copy may already wait in a mailbox.)
+  send_or_park(core, node, peer_id, &member.enc_public, &member.addrs, &payload, false).await?;
   core.db.with(|c| messages::set_delivery(c, id, peer_id, false))?;
   chat::refresh_group_message(core, id, &msg.conversation, None);
   Ok(())

@@ -7,7 +7,7 @@ import { Fragment, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Avatar } from '../components/Avatar';
 import { Icon } from '../components/Icon';
 import { StatusTicks } from '../components/StatusTicks';
-import { formatDay, formatTime, sameDay } from '../lib/format';
+import { describePresence, formatDay, formatTime, sameDay } from '../lib/format';
 import { isMobile } from '../lib/platform';
 import { useApp } from '../store/useApp';
 
@@ -39,7 +39,7 @@ export function ChatView() {
   const title = conv?.title ?? contact?.displayName ?? 'Conversation';
   const online = isGroup ? undefined : contact?.online ?? conv?.online ?? false;
   const canSend = isGroup ? conv?.active ?? true : contact?.state === 'accepted';
-  const subtitle = isGroup ? `${conv?.memberCount ?? 0} members` : online ? 'Online' : 'Offline';
+  const subtitle = isGroup ? `${conv?.memberCount ?? 0} members` : describePresence(online ?? false, contact?.path ?? conv?.path);
 
   // Characters, not UTF-16 units: the backend counts Unicode characters.
   const length = text.length > COUNTER_FROM ? Array.from(text).length : text.length;

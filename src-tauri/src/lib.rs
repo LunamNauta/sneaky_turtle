@@ -77,6 +77,9 @@ pub fn run() {
       commands::groups::delete_group,
       commands::settings::get_settings,
       commands::settings::update_settings,
+      commands::settings::add_relay,
+      commands::settings::remove_relay,
+      commands::settings::test_connection,
       commands::settings::network_status,
     ])
     .run(tauri::generate_context!())

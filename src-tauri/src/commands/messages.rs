@@ -59,6 +59,7 @@ pub async fn list_conversations(state: State<'_, AppState>) -> AppResult<Vec<Con
         kind: "dm".into(),
         title: contact.display_name.clone(),
         online: dto::is_online(&node, &contact.peer_id),
+        path: dto::path_of(&node, &contact.peer_id),
         peer_id: Some(contact.peer_id),
         group_id: None,
         member_count: 0,
@@ -80,6 +81,7 @@ pub async fn list_conversations(state: State<'_, AppState>) -> AppResult<Vec<Con
         member_count: groups::members(c, &group.id)?.len() as i64,
         group_id: Some(group.id),
         online: false,
+        path: None,
         active: group.active,
       }));
     }

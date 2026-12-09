@@ -246,4 +246,76 @@ mod tests {
     assert_eq!(cipher.open(&blob, b"msg-1").unwrap(), b"hi");
     assert!(cipher.open(&blob, b"msg-2").is_err());
   }
+
+  #[test]
+  fn key_derivation_is_deterministic_and_salt_and_password_sensitive() {
+    let salt = [5u8; SALT_LEN];
+    let a = derive_keys("pw", &salt).unwrap();
+    let again = derive_keys("pw", &salt).unwrap();
+    assert_eq!((a.vault_key, a.db_key), (again.vault_key, again.db_key));
+    assert_ne!(a.vault_key, a.db_key, "vault and database keys are domain separated");
+
+    let other_pw = derive_keys("pw2", &salt).unwrap();
+    assert_ne!(a.vault_key, other_pw.vault_key);
+    let other_salt = derive_keys("pw", &[6u8; SALT_LEN]).unwrap();
+    assert_ne!(a.vault_key, other_salt.vault_key);
+  }
+
+  #[test]
+  fn random_salts_and_data_keys_are_unique() {
+    assert_ne!(random_salt(), random_salt());
+    assert_ne!(random_data_key(), random_data_key());
+  }
+
+  #[test]
+  fn field_cipher_rejects_wrong_key_short_and_modified_blobs() {
+    let cipher = FieldCipher::new(&[1u8; 32]);
+    let blob = cipher.seal(b"secret text", b"id-1").unwrap();
+
+    assert!(FieldCipher::new(&[2u8; 32]).open(&blob, b"id-1").is_err(), "wrong key");
+    assert!(cipher.open(&blob[..NONCE_LEN - 1], b"id-1").is_err(), "shorter than a nonce");
+    assert!(cipher.open(&[], b"id-1").is_err(), "empty blob");
+
+    let mut flipped = blob.clone();
+    let last = flipped.len() - 1;
+    flipped[last] ^= 1;
+    assert!(cipher.open(&flipped, b"id-1").is_err(), "modified ciphertext");
+  }
+
+  #[test]
+  fn field_cipher_output_is_randomised_and_does_not_leak_the_text() {
+    let cipher = FieldCipher::new(&[1u8; 32]);
+    let a = cipher.seal(b"same text", b"id").unwrap();
+    let b = cipher.seal(b"same text", b"id").unwrap();
+    assert_ne!(a, b, "fresh nonce per call");
+    assert!(!a.windows(9).any(|w| w == b"same text"));
+    assert_eq!(a.len(), NONCE_LEN + 9 + 16);
+  }
+
+  #[test]
+  fn field_cipher_handles_empty_text() {
+    let cipher = FieldCipher::new(&[1u8; 32]);
+    let blob = cipher.seal(b"", b"id").unwrap();
+    assert_eq!(cipher.open(&blob, b"id").unwrap(), Vec::<u8>::new());
+  }
+
+  #[test]
+  fn corrupted_vault_is_reported() {
+    let salt = random_salt();
+    let keys = derive_keys("pw", &salt).unwrap();
+    let blob = seal_secrets(&keys.vault_key, &Secrets::new(b"id", &[1u8; 32])).unwrap();
+    let mut damaged = blob.clone();
+    let mid = damaged.len() / 2;
+    damaged[mid] ^= 0xff;
+    // An authentication failure is indistinguishable from a wrong password, by design.
+    assert!(matches!(open_secrets(&keys.vault_key, &damaged), Err(AppError::WrongPassword)));
+  }
+
+  #[test]
+  fn empty_password_still_derives_distinct_keys() {
+    // The UI enforces a minimum length; the primitive itself must not misbehave on edge input.
+    let salt = random_salt();
+    let keys = derive_keys("", &salt).unwrap();
+    assert_ne!(keys.vault_key, [0u8; 32]);
+  }
 }

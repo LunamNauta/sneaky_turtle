@@ -14,7 +14,7 @@ use sha2::{ Digest, Sha256 };
 use crate::{
   crypto::identity,
   error::{ AppError, AppResult },
-  network::node::NodeHandle,
+  network::{ node::NodeHandle, relays::RelayInfo },
   state::Core,
   storage::{
     contacts::{ self, Contact, ContactState },
@@ -43,6 +43,15 @@ pub fn fingerprint(identity_public: &[u8]) -> String {
 /// @brief Online = we currently have an open connection to the peer.
 pub fn is_online(node: &NodeHandle, peer_id: &str) -> bool {
   peer_id.parse::<PeerId>().map(|p| node.is_online(&p)).unwrap_or(false)
+}
+
+/// @brief How we reach an online peer: `lan` | `direct` | `relay`. `None` when offline.
+pub fn path_of(node: &NodeHandle, peer_id: &str) -> Option<String> {
+  let peer = peer_id.parse::<PeerId>().ok()?;
+  if !node.is_online(&peer) {
+    return None;
+  }
+  node.path_of(&peer).map(|p| p.as_str().to_string())
 }
 
 // ---------------------------------------------------------------- account
@@ -91,16 +100,19 @@ pub struct ContactDto {
   /// `pending_out` | `pending_in` | `accepted`
   pub state: String,
   pub online: bool,
+  /// `lan` | `direct` | `relay` while online.
+  pub path: Option<String>,
   pub addrs: Vec<String>,
   pub fingerprint: String,
 }
 
-pub fn contact_dto(c: &Contact, online: bool) -> ContactDto {
+pub fn contact_dto(c: &Contact, node: &NodeHandle) -> ContactDto {
   ContactDto {
     peer_id: c.peer_id.clone(),
     display_name: c.display_name.clone(),
     state: c.state.as_str().to_string(),
-    online,
+    online: is_online(node, &c.peer_id),
+    path: path_of(node, &c.peer_id),
     addrs: c.addrs.clone(),
     fingerprint: fingerprint(&c.identity_public),
   }
@@ -221,6 +233,8 @@ pub struct ConversationDto {
   pub last_message: Option<MessageDto>,
   pub unread: i64,
   pub online: bool,
+  /// `lan` | `direct` | `relay` while the contact is online (direct chats only).
+  pub path: Option<String>,
   pub member_count: i64,
   /// False for groups we left or were removed from.
   pub active: bool,
@@ -292,4 +306,31 @@ pub struct NetworkStatusDto {
   /// What goes into the contact code right now.
   pub advertised_addrs: Vec<String>,
   pub connected_peers: usize,
+  /// `public` (no relay needed) | `private` (behind NAT) | `unknown` (not tested yet).
+  pub reachability: String,
+  /// State of every relay we use: `reserved` | `connecting` | `waiting` | `standby`.
+  pub relays: Vec<RelayInfo>,
+  /// Relays that contacts use and we do not: one tap to use them too.
+  pub suggested_relays: Vec<SuggestedRelayDto>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SuggestedRelayDto {
+  /// Name of the contact whose code contains this relay.
+  pub from: String,
+  /// A `STR1:` invite the UI can pass straight to `add_relay`.
+  pub invite: String,
+}
+
+/// @brief Result of the "Test connection" button.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectionTestDto {
+  pub ok: bool,
+  /// `lan` | `direct` | `relay` when ok.
+  pub path: Option<String>,
+  pub rtt_ms: Option<u64>,
+  /// One sentence for the user: the reason when it failed, a hint when it worked.
+  pub message: String,
 }

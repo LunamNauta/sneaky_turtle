@@ -145,4 +145,139 @@ mod tests {
     let sealed = encrypt(b"secret", &public).unwrap();
     assert!(decrypt(&sealed, &other_secret).is_err());
   }
+
+  // ------------------------------------------------------------------------------------------
+  // The three documented test cases (see the project's test plan, section "Test cases").
+  // ------------------------------------------------------------------------------------------
+
+  /// TC-1: a normal message survives the round trip and has the documented sizes.
+  #[test]
+  fn tc1_normal_message_round_trip() {
+    let (secret, public) = generate_encryption_keys();
+    let sealed = encrypt(b"hello turtle", &public).expect("encrypt must succeed");
+
+    assert_eq!(sealed.ciphertext.len(), 12 + 16, "plaintext length + 16-byte Poly1305 tag");
+    assert_eq!(sealed.nonce.len(), 24);
+    assert_ne!(sealed.ephemeral_public_key, *public.as_bytes(), "must use a one-time key, not the long-term one");
+    assert!(
+      !sealed.ciphertext.windows(12).any(|w| w == b"hello turtle"),
+      "plaintext must not appear in the ciphertext"
+    );
+    assert_eq!(decrypt(&sealed, &secret).expect("decrypt"), b"hello turtle");
+  }
+
+  /// TC-2: every call uses fresh randomness, so identical messages never look identical.
+  #[test]
+  fn tc2_each_message_uses_fresh_randomness() {
+    let (secret, public) = generate_encryption_keys();
+    let a = encrypt(b"hello turtle", &public).unwrap();
+    let b = encrypt(b"hello turtle", &public).unwrap();
+
+    assert_ne!(a.ephemeral_public_key, b.ephemeral_public_key);
+    assert_ne!(a.nonce, b.nonce);
+    assert_ne!(a.ciphertext, b.ciphertext);
+    assert_eq!(decrypt(&a, &secret).unwrap(), b"hello turtle");
+    assert_eq!(decrypt(&b, &secret).unwrap(), b"hello turtle");
+  }
+
+  /// TC-3: a low-order (all-zero) recipient key is refused instead of producing a weak key.
+  #[test]
+  fn tc3_low_order_recipient_key_is_rejected() {
+    let zero_key = PublicKey::from([0u8; 32]);
+    let result = encrypt(b"hello turtle", &zero_key);
+    assert!(matches!(result, Err(EncryptionError::KeyDerivation)), "got {result:?}");
+  }
+
+  // ------------------------------------------------------------------------------------------
+  // More cases
+  // ------------------------------------------------------------------------------------------
+
+  #[test]
+  fn empty_plaintext_round_trips() {
+    let (secret, public) = generate_encryption_keys();
+    let sealed = encrypt(b"", &public).unwrap();
+    assert_eq!(sealed.ciphertext.len(), 16, "only the tag");
+    assert_eq!(decrypt(&sealed, &secret).unwrap(), Vec::<u8>::new());
+  }
+
+  #[test]
+  fn large_plaintext_round_trips() {
+    let (secret, public) = generate_encryption_keys();
+    let data: Vec<u8> = (0..1_048_576u32).map(|i| (i % 251) as u8).collect();
+    let sealed = encrypt(&data, &public).unwrap();
+    assert_eq!(sealed.ciphertext.len(), data.len() + 16);
+    assert_eq!(decrypt(&sealed, &secret).unwrap(), data);
+  }
+
+  #[test]
+  fn unicode_text_round_trips() {
+    let (secret, public) = generate_encryption_keys();
+    let text = "héllo 🐢 مرحبا 你好";
+    let sealed = encrypt(text.as_bytes(), &public).unwrap();
+    assert_eq!(String::from_utf8(decrypt(&sealed, &secret).unwrap()).unwrap(), text);
+  }
+
+  #[test]
+  fn every_modified_field_is_detected() {
+    let (secret, public) = generate_encryption_keys();
+    let good = encrypt(b"hello turtle", &public).unwrap();
+
+    let mut bad_nonce = good.clone();
+    bad_nonce.nonce[0] ^= 0x80;
+    assert!(matches!(decrypt(&bad_nonce, &secret), Err(EncryptionError::Decryption)));
+
+    // A different (valid) one-time key derives a different shared secret.
+    let mut bad_key = good.clone();
+    bad_key.ephemeral_public_key = *generate_encryption_keys().1.as_bytes();
+    assert!(matches!(decrypt(&bad_key, &secret), Err(EncryptionError::Decryption)));
+
+    let mut truncated = good.clone();
+    truncated.ciphertext.pop();
+    assert!(decrypt(&truncated, &secret).is_err());
+
+    let mut extended = good.clone();
+    extended.ciphertext.push(0);
+    assert!(decrypt(&extended, &secret).is_err());
+
+    let mut empty = good.clone();
+    empty.ciphertext.clear();
+    assert!(decrypt(&empty, &secret).is_err());
+
+    // The untouched original still works: the checks above did not damage anything shared.
+    assert!(decrypt(&good, &secret).is_ok());
+  }
+
+  #[test]
+  fn low_order_ephemeral_key_is_rejected_on_decrypt() {
+    let (secret, public) = generate_encryption_keys();
+    let mut sealed = encrypt(b"x", &public).unwrap();
+    sealed.ephemeral_public_key = [0u8; 32];
+    assert!(matches!(decrypt(&sealed, &secret), Err(EncryptionError::KeyDerivation)));
+  }
+
+  #[test]
+  fn wire_format_survives_json() {
+    // EncryptedData travels inside the network envelope, so it must serialise losslessly.
+    let (secret, public) = generate_encryption_keys();
+    let sealed = encrypt(b"over the wire", &public).unwrap();
+    let json = serde_json::to_vec(&sealed).unwrap();
+    let back: EncryptedData = serde_json::from_slice(&json).unwrap();
+    assert_eq!(decrypt(&back, &secret).unwrap(), b"over the wire");
+  }
+
+  #[test]
+  fn generated_keys_are_unique_and_consistent() {
+    let (s1, p1) = generate_encryption_keys();
+    let (_, p2) = generate_encryption_keys();
+    assert_ne!(p1.as_bytes(), p2.as_bytes());
+    assert_eq!(PublicKey::from(&s1).as_bytes(), p1.as_bytes());
+  }
+
+  #[test]
+  fn key_derivation_is_deterministic_and_input_sensitive() {
+    let a = derive_ephemeral_key(&[1u8; 32]).unwrap();
+    assert_eq!(a, derive_ephemeral_key(&[1u8; 32]).unwrap());
+    assert_ne!(a, derive_ephemeral_key(&[2u8; 32]).unwrap());
+    assert_ne!(a, [0u8; 32]);
+  }
 }

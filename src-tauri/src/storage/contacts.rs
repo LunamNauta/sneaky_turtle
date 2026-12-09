@@ -143,6 +143,19 @@ pub fn merge_addrs(conn: &Connection, peer_id: &str, fresh: &[String]) -> AppRes
   Ok(())
 }
 
+/// @brief Replaces the stored addresses with the ones the contact announced themselves.
+///
+/// The contact's own, current list is authoritative; merging would keep dead addresses
+/// (an old IP, an expired relay circuit) for ever and slow down every dial.
+pub fn set_addrs(conn: &Connection, peer_id: &str, addrs: &[String]) -> AppResult<()> {
+  let capped: Vec<&String> = addrs.iter().take(MAX_ADDRS).collect();
+  conn.execute(
+    "UPDATE contacts SET addrs = ?2 WHERE peer_id = ?1",
+    params![peer_id, serde_json::to_string(&capped).unwrap_or_else(|_| "[]".into())],
+  )?;
+  Ok(())
+}
+
 /// @brief Number of contact requests waiting for the user's decision.
 pub fn count_pending_in(conn: &Connection) -> AppResult<i64> {
   Ok(conn.query_row("SELECT COUNT(*) FROM contacts WHERE state = 'pending_in'", [], |r| r.get(0))?)
@@ -151,4 +164,86 @@ pub fn count_pending_in(conn: &Connection) -> AppResult<i64> {
 pub fn delete(conn: &Connection, peer_id: &str) -> AppResult<()> {
   conn.execute("DELETE FROM contacts WHERE peer_id = ?1", [peer_id])?;
   Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use crate::storage::Db;
+
+  fn contact(id: &str, name: &str, state: ContactState) -> Contact {
+    Contact {
+      peer_id: id.into(),
+      display_name: name.into(),
+      identity_public: vec![1, 2, 3],
+      enc_public: vec![4; 32],
+      addrs: vec!["/ip4/10.0.0.1/tcp/1".into()],
+      state,
+      accept_notified: false,
+      created_at: 5,
+    }
+  }
+
+  #[test]
+  fn insert_get_and_list_sorted_case_insensitively() {
+    let db = Db::open_in_memory().unwrap();
+    for (id, name) in [("p1", "charlie"), ("p2", "Alice"), ("p3", "bob")] {
+      db.with(|c| insert(c, &contact(id, name, ContactState::Accepted))).unwrap();
+    }
+    let names: Vec<String> = db.with(|c| list(c)).unwrap().into_iter().map(|c| c.display_name).collect();
+    assert_eq!(names, vec!["Alice", "bob", "charlie"]);
+    assert_eq!(db.with(|c| get(c, "p1")).unwrap().unwrap().enc_public, vec![4; 32]);
+    assert!(db.with(|c| get(c, "nobody")).unwrap().is_none());
+  }
+
+  #[test]
+  fn re_inserting_never_overwrites_keys_or_state() {
+    // Protects against a second contact code silently replacing a stored key.
+    let db = Db::open_in_memory().unwrap();
+    db.with(|c| insert(c, &contact("p1", "Alice", ContactState::Accepted))).unwrap();
+    let mut evil = contact("p1", "Mallory", ContactState::PendingIn);
+    evil.enc_public = vec![9; 32];
+    db.with(|c| insert(c, &evil)).unwrap();
+
+    let stored = db.with(|c| get(c, "p1")).unwrap().unwrap();
+    assert_eq!(stored.enc_public, vec![4; 32], "key unchanged");
+    assert_eq!(stored.state, ContactState::Accepted, "state unchanged");
+    assert_eq!(stored.display_name, "Mallory", "profile fields do refresh");
+  }
+
+  #[test]
+  fn handshake_state_transitions_and_pending_count() {
+    let db = Db::open_in_memory().unwrap();
+    db.with(|c| insert(c, &contact("p1", "A", ContactState::PendingIn))).unwrap();
+    db.with(|c| insert(c, &contact("p2", "B", ContactState::PendingIn))).unwrap();
+    db.with(|c| insert(c, &contact("p3", "C", ContactState::Accepted))).unwrap();
+    assert_eq!(db.with(|c| count_pending_in(c)).unwrap(), 2);
+
+    db.with(|c| set_state(c, "p1", ContactState::Accepted, false)).unwrap();
+    assert_eq!(db.with(|c| count_pending_in(c)).unwrap(), 1);
+    assert!(!db.with(|c| get(c, "p1")).unwrap().unwrap().accept_notified);
+    db.with(|c| set_accept_notified(c, "p1", true)).unwrap();
+    assert!(db.with(|c| get(c, "p1")).unwrap().unwrap().accept_notified);
+
+    db.with(|c| delete(c, "p2")).unwrap();
+    assert_eq!(db.with(|c| count_pending_in(c)).unwrap(), 0);
+  }
+
+  #[test]
+  fn merged_addresses_go_first_without_duplicates_and_are_capped() {
+    let db = Db::open_in_memory().unwrap();
+    db.with(|c| insert(c, &contact("p1", "A", ContactState::Accepted))).unwrap();
+    db.with(|c| merge_addrs(c, "p1", &["/ip4/9.9.9.9/tcp/9".to_string(), "/ip4/10.0.0.1/tcp/1".to_string()])).unwrap();
+    assert_eq!(
+      db.with(|c| get(c, "p1")).unwrap().unwrap().addrs,
+      vec!["/ip4/9.9.9.9/tcp/9".to_string(), "/ip4/10.0.0.1/tcp/1".to_string()]
+    );
+
+    let many: Vec<String> = (0..100).map(|i| format!("/ip4/1.1.1.1/tcp/{i}")).collect();
+    db.with(|c| merge_addrs(c, "p1", &many)).unwrap();
+    assert_eq!(db.with(|c| get(c, "p1")).unwrap().unwrap().addrs.len(), MAX_ADDRS);
+    // Unknown contacts are ignored rather than created.
+    db.with(|c| merge_addrs(c, "ghost", &many)).unwrap();
+    assert!(db.with(|c| get(c, "ghost")).unwrap().is_none());
+  }
 }

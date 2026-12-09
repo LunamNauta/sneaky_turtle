@@ -229,8 +229,8 @@ export const useApp = create<AppStore>()((set, get) => ({
 
   onPresence(event) {
     set((s) => ({
-      contacts: s.contacts.map((c) => (c.peerId === event.peerId ? { ...c, online: event.online } : c)),
-      conversations: s.conversations.map((c) => (c.peerId === event.peerId ? { ...c, online: event.online } : c)),
+      contacts: s.contacts.map((c) => (c.peerId === event.peerId ? { ...c, online: event.online, path: event.path ?? null } : c)),
+      conversations: s.conversations.map((c) => (c.peerId === event.peerId ? { ...c, online: event.online, path: event.path ?? null } : c)),
     }));
   },
 

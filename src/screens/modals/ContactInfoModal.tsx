@@ -2,10 +2,14 @@
  * @file ContactInfoModal.tsx
  * @brief Details of one contact: verify the fingerprint, message or remove them.
  */
+import { useState } from 'react';
+
 import { api, errorText } from '../../api/commands';
+import type { ConnectionTest } from '../../api/types';
 import { Avatar } from '../../components/Avatar';
 import { CopyField } from '../../components/CopyField';
 import { Modal } from '../../components/Modal';
+import { describePresence } from '../../lib/format';
 import { useApp } from '../../store/useApp';
 
 export function ContactInfoModal({ peerId }: { peerId: string }) {
@@ -15,6 +19,8 @@ export function ContactInfoModal({ peerId }: { peerId: string }) {
   const openConversation = useApp((s) => s.openConversation);
   const setTab = useApp((s) => s.setTab);
   const toast = useApp((s) => s.toast);
+  const [testing, setTesting] = useState(false);
+  const [result, setResult] = useState<ConnectionTest | null>(null);
 
   if (!contact) {
     return (
@@ -23,6 +29,18 @@ export function ContactInfoModal({ peerId }: { peerId: string }) {
       </Modal>
     );
   }
+
+  const testConnection = async () => {
+    setTesting(true);
+    setResult(null);
+    try {
+      setResult(await api.testConnection(peerId));
+    } catch (error) {
+      setResult({ ok: false, path: null, rttMs: null, message: errorText(error) });
+    } finally {
+      setTesting(false);
+    }
+  };
 
   const remove = async () => {
     try {
@@ -41,7 +59,7 @@ export function ContactInfoModal({ peerId }: { peerId: string }) {
       <div className="preview-card">
         <Avatar name={contact.displayName} size={72} online={contact.online} />
         <h3>{contact.displayName}</h3>
-        <p className="muted">{contact.online ? 'Online' : 'Offline'}</p>
+        <p className="muted">{describePresence(contact.online, contact.path)}</p>
         <CopyField label="Key fingerprint" value={contact.fingerprint} />
         <CopyField label="Peer ID" value={contact.peerId} />
         {contact.state === 'accepted' && (
@@ -55,6 +73,15 @@ export function ContactInfoModal({ peerId }: { peerId: string }) {
           >
             Message
           </button>
+        )}
+        <button className="btn btn-block" onClick={testConnection} disabled={testing}>
+          {testing ? 'Testing…' : 'Test connection'}
+        </button>
+        {result && (
+          <p className={result.ok ? 'hint' : 'form-error'} role="status">
+            {result.message}
+            {result.ok && result.rttMs !== null ? ` (${result.rttMs} ms)` : ''}
+          </p>
         )}
         <button className="btn btn-danger btn-block" onClick={remove}>Remove contact</button>
       </div>

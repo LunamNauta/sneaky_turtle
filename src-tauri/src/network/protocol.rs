@@ -6,8 +6,9 @@
 //!
 //! Layers of protection on every chat message:
 //!   1. libp2p Noise: encrypts and authenticates the connection itself.
-//!   2. `SealedEnvelope.encrypted`: payload encrypted to the recipient's X25519 key.
-//!   3. `SealedEnvelope.signature`: Ed25519 signature by the sender over the ciphertext.
+//!   2. `SealedEnvelope.encrypted`: sender, signature and payload, padded and encrypted to the
+//!      recipient's X25519 key ("sealed sender", see `chat::sealed`).
+//!   3. Inside it, an Ed25519 signature by the sender over (sender, recipient, time, payload).
 //!
 //! Contact requests are not sealed because the receiver does not know the sender yet;
 //! they carry a self-signed contact code instead.
@@ -17,7 +18,7 @@ use serde::{ Deserialize, Serialize };
 use crate::crypto::encryption::EncryptedData;
 
 /// libp2p protocol identifier. Bump the version on breaking wire changes.
-pub const PROTOCOL_NAME: &str = "/sneakyturtle/1.1.0";
+pub const PROTOCOL_NAME: &str = "/sneakyturtle/1.2.0";
 /// Upper bound from the use case: "up to 4000 characters".
 pub const MAX_MESSAGE_CHARS: usize = 4000;
 
@@ -40,16 +41,47 @@ pub enum WireResponse {
   Rejected(String),
 }
 
-/// @brief Encrypted, signed container for a `Payload`.
+/// @brief The only thing that travels for a chat message: one encrypted blob.
+///
+/// It names neither sender nor recipient (both are inside, see `chat::sealed`), and its size is
+/// padded to a bucket. Whoever carries it - a relay, a mailbox, a network observer - learns
+/// nothing about who talks to whom or how long the message is.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SealedEnvelope {
-  /// Sender PeerId (must equal the authenticated connection peer).
-  pub sender: String,
-  /// Intended recipient PeerId. Signed, so a captured envelope cannot be replayed to someone else.
-  pub recipient: String,
   pub encrypted: EncryptedData,
-  /// Ed25519 signature over `chat::signing_input`.
-  pub signature: Vec<u8>,
+}
+
+/// First byte of the compact form (`SealedEnvelope::to_bytes`).
+const BLOB_VERSION: u8 = 2;
+
+impl SealedEnvelope {
+  /// @brief Compact binary form used in relay mailboxes: `version | ephemeral key | nonce | ciphertext`.
+  ///
+  /// (JSON would write every byte as a decimal number and roughly quadruple the size.)
+  pub fn to_bytes(&self) -> Vec<u8> {
+    let data = &self.encrypted;
+    let mut out = Vec::with_capacity(1 + 32 + 24 + data.ciphertext.len());
+    out.push(BLOB_VERSION);
+    out.extend_from_slice(&data.ephemeral_public_key);
+    out.extend_from_slice(&data.nonce);
+    out.extend_from_slice(&data.ciphertext);
+    out
+  }
+
+  /// @brief Parses `to_bytes` output; `None` for anything else (wrong version, too short).
+  pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+    let (&version, rest) = bytes.split_first()?;
+    if version != BLOB_VERSION || rest.len() < 32 + 24 + 16 {
+      return None; // 16 = the AEAD tag: nothing shorter can be a valid ciphertext
+    }
+    Some(Self {
+      encrypted: EncryptedData {
+        ephemeral_public_key: rest[..32].try_into().ok()?,
+        nonce: rest[32..56].try_into().ok()?,
+        ciphertext: rest[56..].to_vec(),
+      },
+    })
+  }
 }
 
 /// @brief What an envelope contains after decryption (JSON encoded before encryption).
@@ -64,6 +96,10 @@ pub enum Payload {
   /// A batch of signed group ops. Anyone who holds ops the receiver may lack sends them:
   /// admins after an edit, leavers to announce they left, members to catch peers up.
   GroupSync { group_id: String, ops: Vec<GroupOp> },
+  /// "Reach me here": the sender's current addresses. They travel inside the encrypted
+  /// payload so that only contacts learn them (the connection handshake no longer reveals
+  /// them to strangers and relays).
+  Addrs { addrs: Vec<String> },
 }
 
 /// @brief A group member together with everything needed to talk to them.
@@ -108,4 +144,28 @@ pub enum OpKind {
   SetAdmin { peer_id: String, is_admin: bool },
   /// The author leaves the group.
   Leave,
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn the_compact_form_round_trips_and_rejects_junk() {
+    let envelope = SealedEnvelope {
+      encrypted: EncryptedData { ephemeral_public_key: [1; 32], nonce: [2; 24], ciphertext: vec![3; 100] },
+    };
+    let bytes = envelope.to_bytes();
+    assert_eq!(bytes.len(), 1 + 32 + 24 + 100, "no overhead beyond the three fields");
+    let back = SealedEnvelope::from_bytes(&bytes).unwrap();
+    assert_eq!(back.encrypted.ephemeral_public_key, [1; 32]);
+    assert_eq!(back.encrypted.nonce, [2; 24]);
+    assert_eq!(back.encrypted.ciphertext, vec![3; 100]);
+
+    assert!(SealedEnvelope::from_bytes(&[]).is_none());
+    assert!(SealedEnvelope::from_bytes(&bytes[..60]).is_none(), "too short to hold a tag");
+    let mut other_version = bytes.clone();
+    other_version[0] = 9;
+    assert!(SealedEnvelope::from_bytes(&other_version).is_none());
+  }
 }

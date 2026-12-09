@@ -1,0 +1,37 @@
+# systemd unit for the SneakyTurtle relay.
+#
+#   sudo useradd --system --home /var/lib/sneakyturtle-relay --create-home --shell /usr/sbin/nologin sneakyturtle
+#   sudo install -m 755 target/release/sneakyturtle-relay /usr/local/bin/
+#   sudo cp deploy/sneakyturtle-relay.service /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now sneakyturtle-relay
+#   sudo sneakyturtle-relay --data-dir /var/lib/sneakyturtle-relay --show-token   # dashboard password
+[Unit]
+Description=SneakyTurtle relay
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=sneakyturtle
+# Dashboard on localhost only. Reach it with: ssh -L 9090:127.0.0.1:9090 you@server
+ExecStart=/usr/local/bin/sneakyturtle-relay --data-dir /var/lib/sneakyturtle-relay --dashboard 127.0.0.1:9090
+Restart=on-failure
+RestartSec=5
+Environment=RUST_LOG=info
+# Plenty of descriptors for many simultaneous connections.
+LimitNOFILE=65536
+
+# Hardening: the relay only needs the network and its own data directory.
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/sneakyturtle-relay
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+CapabilityBoundingSet=
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

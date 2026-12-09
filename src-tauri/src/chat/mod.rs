@@ -10,25 +10,28 @@
 pub mod group_log;
 pub mod group_sync;
 pub mod inbound;
+pub mod mailbox;
 pub mod outbound;
 pub mod ratelimit;
+pub mod sealed;
+
+#[cfg(test)]
+mod integration_tests;
 
 use std::{
   sync::Arc,
   time::{ SystemTime, UNIX_EPOCH },
 };
 
-use libp2p::{ identity::PublicKey as IdentityPublic, PeerId };
-use x25519_dalek::PublicKey as X25519Public;
+use libp2p::PeerId;
 
 use crate::{
-  crypto::{ encryption::{ self, EncryptedData }, identity },
-  error::{ AppError, AppResult },
+    error::{ AppError, AppResult },
   events::{ self, StatusEvent },
   network::{
     contact_code,
     node::NodeHandle,
-    protocol::{ MemberInfo, Payload, SealedEnvelope },
+    protocol::MemberInfo,
   },
   state::Core,
   storage::{
@@ -66,49 +69,7 @@ pub fn build_contact_code(core: &Core, addrs: &[String]) -> AppResult<String> {
   contact_code::encode(&core.username, &core.keypair, &core.enc_public, addrs)
 }
 
-/// @brief Bytes covered by the envelope signature.
-///
-/// Includes sender and recipient so a captured envelope cannot be replayed to a
-/// different person, and the whole ciphertext so it cannot be modified.
-fn signing_input(sender: &str, recipient: &str, data: &EncryptedData) -> Vec<u8> {
-  let mut out = b"sneaky_turtle-envelope-v1\0".to_vec();
-  out.extend_from_slice(sender.as_bytes());
-  out.push(0);
-  out.extend_from_slice(recipient.as_bytes());
-  out.push(0);
-  out.extend_from_slice(&data.ephemeral_public_key);
-  out.extend_from_slice(&data.nonce);
-  out.extend_from_slice(&data.ciphertext);
-  out
-}
-
-/// @brief Encrypts `payload` for one recipient and signs it.
-/// @param recipient     Recipient PeerId.
-/// @param recipient_enc Recipient's X25519 public key bytes.
-pub fn seal(core: &Core, recipient: &PeerId, recipient_enc: &[u8], payload: &Payload) -> AppResult<SealedEnvelope> {
-  let key = X25519Public::from(key32(recipient_enc)?);
-  let plaintext = serde_json::to_vec(payload).map_err(|e| AppError::Internal(e.to_string()))?;
-  let encrypted = encryption::encrypt(&plaintext, &key)?;
-
-  let sender = core.peer_id.to_string();
-  let recipient = recipient.to_string();
-  let signature = identity::sign(&signing_input(&sender, &recipient, &encrypted), &core.keypair)?;
-  Ok(SealedEnvelope { sender, recipient, encrypted, signature })
-}
-
-/// @brief Verifies the signature first, then decrypts (Usecase-001 step 7).
-/// @param sender_key The sender's identity key as stored locally - never taken from the envelope.
-pub fn open(core: &Core, envelope: &SealedEnvelope, sender_key: &IdentityPublic) -> AppResult<Payload> {
-  if envelope.recipient != core.peer_id.to_string() {
-    return Err(AppError::Invalid("Message was addressed to someone else".into()));
-  }
-  let signed = signing_input(&envelope.sender, &envelope.recipient, &envelope.encrypted);
-  if !identity::verify(&signed, &envelope.signature, sender_key) {
-    return Err(AppError::Invalid("Message signature is invalid".into()));
-  }
-  let plaintext = encryption::decrypt(&envelope.encrypted, &core.enc_secret)?;
-  serde_json::from_slice(&plaintext).map_err(|_| AppError::Invalid("Malformed message".into()))
-}
+pub use sealed::{ open, seal, Opened };
 
 /// @brief Advances a message status in the database and tells the UI if it changed.
 pub fn update_status(core: &Core, id: &str, conversation: &str, status: MessageStatus, error: Option<String>) {
@@ -205,6 +166,7 @@ pub async fn sync_peer(core: Arc<Core>, node: NodeHandle, peer: PeerId) {
           }
         }
         outbound::flush_receipts(&core, &node, &contact.peer_id, &contact.enc_public, &contact.addrs).await;
+        outbound::send_addresses(&core, &node, &contact).await;
       }
       ContactState::PendingIn => {}
     }

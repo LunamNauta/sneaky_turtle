@@ -32,7 +32,7 @@ base64 = "0.22"
 # default-features = false: we list exactly what we use so Android builds stay lean.
 libp2p = { version = "0.55", default-features = false, features = [
   "tokio", "tcp", "quic", "dns", "noise", "yamux", "ed25519", "macros",
-  "identify", "ping", "mdns", "upnp", "relay", "dcutr",
+  "identify", "ping", "mdns", "upnp", "relay", "dcutr", "autonat",
   "request-response", "cbor",
 ] }
 

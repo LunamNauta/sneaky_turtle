@@ -66,8 +66,7 @@ pub async fn add_contact(state: State<'_, AppState>, code: String) -> AppResult<
       match existing.state {
         // Usecase-001 extension 3A: already a contact -> nothing to do.
         ContactState::Accepted => {
-          let online = dto::is_online(&node, &peer_id);
-          return Ok(AddContactResult { contact: dto::contact_dto(&existing, online), reachable: true, message: None });
+          return Ok(AddContactResult { contact: dto::contact_dto(&existing, &node), reachable: true, message: None });
         }
         // They asked us first; scanning their code is our consent.
         ContactState::PendingIn => core.db.with(|c| contacts::set_state(c, &peer_id, ContactState::Accepted, false))?,
@@ -97,9 +96,8 @@ pub async fn add_contact(state: State<'_, AppState>, code: String) -> AppResult<
   let outcome = outbound::send_contact_handshake(core, &node, &contact, accepting).await;
 
   let contact = core.db.with(|c| contacts::get(c, &peer_id))?.unwrap_or(contact);
-  let online = dto::is_online(&node, &peer_id);
   Ok(AddContactResult {
-    contact: dto::contact_dto(&contact, online),
+    contact: dto::contact_dto(&contact, &node),
     reachable: outcome.is_ok(),
     message: outcome.err().map(|e| e.to_string()),
   })
@@ -147,6 +145,6 @@ pub async fn list_contacts(state: State<'_, AppState>) -> AppResult<Vec<ContactD
   let list = session.core.db.with(|c| contacts::list(c))?;
   Ok(list
     .iter()
-    .map(|c| dto::contact_dto(c, dto::is_online(&node, &c.peer_id)))
+    .map(|c| dto::contact_dto(c, &node))
     .collect())
 }

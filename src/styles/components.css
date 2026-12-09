@@ -56,3 +56,10 @@ html.is-scanning .modal-scrim { background: transparent !important; backdrop-fil
 .member-name { flex: 1; min-width: 120px; font-weight: 600; }
 .member-name em { font-style: normal; font-weight: 400; color: var(--st-text-muted); }
 .member-name small { font-weight: 400; color: var(--st-text-faint); }
+
+/* ---------- relays ---------- */
+.relay-row { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; padding: 8px 0; border-bottom: 1px solid var(--st-border); }
+.relay-addr { flex: 1 1 200px; overflow-wrap: anywhere; }
+.pill { display: inline-block; padding: 2px 10px; border-radius: 999px; font-size: 12px; font-weight: 600; background: var(--st-surface); color: var(--st-text-muted); }
+.pill-reserved { background: var(--st-accent-soft); color: var(--st-accent); }
+.pill-waiting { background: var(--st-surface); color: var(--st-danger); }
